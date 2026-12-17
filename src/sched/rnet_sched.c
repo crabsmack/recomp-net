@@ -1418,7 +1418,7 @@ static void np_auto_delay_tick(uint32_t now)
                     "RBE_RB_AUTO_DELAY=0 off)\n");
         fflush(stderr);
     }
-    if (!s_enabled || !s)
+    if (!s)
         return;
     if (!rnet_sched_real_delay_enabled())
         return; /* D is not a latency budget in legacy zero-delay mode */
@@ -1462,6 +1462,15 @@ static void np_auto_delay_tick(uint32_t now)
     else
         g_transit_x16 = (uint32_t)transit_x16;
     g_transit_have = 1;
+
+    /* The transit estimate feeds the cushion rebuild's achievable lead (§57)
+     * whether or not D is provisioned automatically: a host that fixes D
+     * (RBE_RB_AUTO_DELAY=0) otherwise never measures transit, the rebuild
+     * then waits for lead >= D-1, which a link with real transit reaches only
+     * by chance (a two-machine game on a fixed D: 22.5 s and 21.0 s of
+     * stalled ticks after two episodes, transit_est 0.00). */
+    if (!s_enabled)
+        return;
 
     if (sched_local_slot() != 0)
         return; /* host proposes; guests follow DELAY_SYNC */

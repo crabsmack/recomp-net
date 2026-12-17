@@ -1,4 +1,6 @@
 #include "recomp_net/recomp_net.h"
+#include "rnet_driver_internal.h"
+#include "recomp_net/startup_profiles.h"
 
 #include "ice/rnet_ice_internal.h"
 #include "input/rnet_rings.h"
@@ -87,9 +89,37 @@ typedef struct RNetIceHubBridge
 
 struct RNetSession
 {
+    int local_inputs;
+    int telemetry; /* opt-in path echo and sample ages (rnet_session_enable_telemetry) */
+    RNetCanonicalizeFn canonicalize;
+    void *canonicalize_ctx;
+    rnet_u32 sample_tick[RNET_HISTORY_LENGTH];
+    rnet_u64 sample_ms[RNET_HISTORY_LENGTH];
+    rnet_u8 sample_valid[RNET_HISTORY_LENGTH];
+    RNetPeerTelemetry echo_peer[RNET_MAX_SLOTS];
+    struct { rnet_u32 seq, expected, seen; rnet_u64 sent_ms; } echo[32];
+    rnet_u32 echo_seq;
+    rnet_u64 echo_last_ms;
+    /* Fixed startup agreement. Reserved RB_SYNC ops are consumed here, never
+     * by the rollback driver's episode queue. Kept across rollback/resync. */
+    struct {
+        int active, refused;
+        rnet_u32 qualification, occupied, offers, acks, acknowledged_by;
+        rnet_u32 selected, transcript;
+        RNetProfileCaps caps[RNET_MAX_SLOTS];
+        int full_identity;
+        rnet_u8 identity[32], identity_parts[RNET_MAX_SLOTS];
+        rnet_u64 last_tx;
+        int dirty;
+    } profiles;
     RNetConfig cfg;
     RNetHostVTable host;
     RNetTransport transport;
+    RNetDriverCounters *driver;
+    RNetSessionDriver *idle;
+    rnet_u32 rollback_peers;
+    int idle_failed;
+    int delay_mismatch_logged;
     RNetIceAgent *ice;
     /* ICE hub (host-as-relay): one agent per guest seat in ice_hub_mask. */
     RNetIceAgent *ice_hub[RNET_MAX_SLOTS];
@@ -198,6 +228,15 @@ struct RNetSession
     rnet_u8 state_probe_released_slot;
     rnet_u32 state_probe_released_size;
     rnet_u32 state_probe_released_crc;
+    rnet_u16 state_probe_released_epoch;
+    /* A ready/control ACK may be lost after the app advances its input
+     * epoch. Replay this exact answer without reapplying the old request. */
+    struct {
+        int valid;
+        rnet_u16 epoch;
+        rnet_u8 op, slot, match;
+        rnet_u32 size, crc;
+    } state_probe_answer;
     /* When set, pump must not emit INPUT bundles. Used across LOAD apply/ready
      * so pre-resync tip rows cannot clobber the post-hard_resync epoch
      * (tick % RNET_HISTORY_LENGTH collisions). Cleared by prime_delay_inputs. */
@@ -296,7 +335,13 @@ struct RNetSession
     char modset_ack_reason[RNET_MAX_SLOTS][RNET_MODSET_REASON_MAX];
     rnet_u8 modset_ack_status[RNET_MAX_SLOTS];
     rnet_u32 modset_ack_pending; /* bit i = seat i's answer is waiting */
-    rnet_u32 rb_resolved_q[RNET_RB_CTRL_QUEUE];
+    /* RESOLVED is a watermark, so the queue holds at most one entry per
+     * sender (the highest): with more than two seats the receiver must know
+     * WHICH peer has resolved how far, not just that somebody has. */
+    struct {
+        rnet_u32 through;
+        rnet_u8 from;
+    } rb_resolved_q[RNET_RB_CTRL_QUEUE];
     int rb_resolved_head, rb_resolved_tail, rb_resolved_count;
 
     /* Peer GBA Multi SEND barrier (0-delay; not pad INPUT). */
@@ -334,6 +379,21 @@ const char *rnet_admit_stall_name(RNetAdmitStall reason)
     }
 }
 
+static rnet_u64 retry_interval(const RNetSession *s,rnet_u64 now,rnet_u64 base)
+{
+    if (!s->driver || !s->driver->stalled || now < s->driver->stalled) return base;
+    rnet_u64 age=now-s->driver->stalled;
+    return age<50 ? base : (age<250 ? 25 : 100);
+}
+
+static void received_new(RNetSession *s,rnet_u8 slot)
+{
+    if (s->driver && (s->driver->awaited & (1u<<slot))) {
+        s->driver->stalled=0;
+        s->driver->awaited=0;
+    }
+}
+
 static void note_admit_stall(RNetSession *s, RNetAdmitStall reason)
 {
     rnet_u64 now;
@@ -344,6 +404,20 @@ static void note_admit_stall(RNetSession *s, RNetAdmitStall reason)
         s->stall_streaks++;
     s->consecutive_stalls++;
     now = session_now(s);
+    if (s->driver && s->driver->backoff &&
+        (reason==RNET_ADMIT_WAIT_REMOTE_INPUT || reason==RNET_ADMIT_WAIT_CONFIRM)) {
+        const rnet_u32 tick=s->sim_tick, index=tick%RNET_HISTORY_LENGTH;
+        s->driver->awaited=0;
+        for (rnet_u8 slot=0;slot<s->cfg.slot_count;++slot) {
+            if (slot==s->cfg.local_slot || !rnet_config_slot_occupied(&s->cfg,slot)) continue;
+            RNetInputSample sample;
+            int missing=reason==RNET_ADMIT_WAIT_REMOTE_INPUT ?
+                !rnet_ring_get(&s->remote_rings[slot],tick,&sample) :
+                (!s->peer_history_valid[index][slot] || s->peer_history_tick[index][slot]!=tick);
+            if (missing) s->driver->awaited |= 1u<<slot;
+        }
+        if (!s->driver->stalled) s->driver->stalled=now ? now : 1;
+    }
     if (s->stall_started_ms == 0)
         s->stall_started_ms = now ? now : 1;
     s->last_admit_wait_ms = (rnet_u32)(now - s->stall_started_ms);
@@ -365,12 +439,226 @@ static void note_admit_ok(RNetSession *s)
     } else {
         s->last_admit_wait_ms = 0;
     }
+    if (s->driver) {s->driver->stalled=0;s->driver->awaited=0;}
     s->last_stall = RNET_ADMIT_OK;
     s->consecutive_stalls = 0;
     s->admit_ok_count++;
 }
 
+static rnet_u8 session_wire_version(const RNetSession *s)
+{
+    return (rnet_u8)(s->local_inputs ? RNET_WIRE_VERSION_LOCAL : RNET_WIRE_VERSION);
+}
+
 static void send_raw(RNetSession *s, const rnet_u8 *buf, int len);
+/* A send may come directly from the rollback driver, outside pump(). */
+static int session_send(RNetSession *s, const rnet_u8 *buf, size_t len)
+{
+    rnet_idle_enter(s->idle);
+    int n = rnet_transport_send(&s->transport, buf, len);
+    rnet_idle_leave(s->idle);
+    return n;
+}
+
+static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16 epoch);
+
+/* Additive RB_SYNC startup ops, deliberately separate from episode state.
+ * Offers are copied once. Retries do not observe or change host capabilities. */
+#define PROFILE_OFFER RNET_RB_SYNC_OP_PROFILE_OFFER
+#define PROFILE_ACK RNET_RB_SYNC_OP_PROFILE_ACK
+#define PROFILE_IDENTITY RNET_RB_SYNC_OP_PROFILE_IDENTITY
+
+static rnet_u32 profile_identity_word(const rnet_u8 *bytes)
+{
+    return (rnet_u32)bytes[0] | ((rnet_u32)bytes[1]<<8) |
+        ((rnet_u32)bytes[2]<<16) | ((rnet_u32)bytes[3]<<24);
+}
+
+static rnet_u32 profile_fold(rnet_u32 h, rnet_u32 word)
+{
+    int byte;
+    for (byte = 0; byte < 4; ++byte) {
+        h = (h ^ (word & 255u)) * 16777619u;
+        word >>= 8;
+    }
+    return h;
+}
+
+static void profiles_choose(RNetSession *s)
+{
+    rnet_u32 common = ~(rnet_u32)0, h = 2166136261u;
+    int i;
+    if (s->profiles.offers != s->profiles.occupied || s->profiles.acks) return;
+    if(s->profiles.full_identity) {
+        for(i=0;i<s->cfg.slot_count;++i)
+            if((s->profiles.occupied&(1u<<i)) && s->profiles.identity_parts[i]!=7u)return;
+        for(i=0;i<8;++i)h=profile_fold(h,profile_identity_word(s->profiles.identity+i*4));
+    }
+    h = profile_fold(h, s->profiles.qualification);
+    h = profile_fold(h, s->cfg.slot_count);
+    h = profile_fold(h, s->profiles.occupied);
+    for (i = 0; i < s->cfg.slot_count; ++i) {
+        const RNetProfileCaps *c = &s->profiles.caps[i];
+        if (!(s->profiles.occupied & (1u << i))) continue;
+        common &= c->profiles;
+        h = profile_fold(h, (rnet_u32)i);
+        h = profile_fold(h, c->cpu_features);
+        h = profile_fold(h, c->backends);
+        h = profile_fold(h, c->profiles);
+        h = profile_fold(h, c->architecture);
+    }
+    if (!(common & 1u)) { s->profiles.refused = 1; return; }
+    for (i = 31; i > 0 && !(common & (1u << i)); --i) {}
+    s->profiles.selected = (rnet_u32)i;
+    s->profiles.transcript = profile_fold(h, (rnet_u32)i);
+    s->profiles.acks = 1u << s->cfg.local_slot;
+    s->profiles.acknowledged_by = s->profiles.acks;
+    s->profiles.dirty = 1;
+}
+
+static void profiles_receive(RNetSession *s, const RNetDecodedPacket *p)
+{
+    rnet_u32 bit;
+    if (!s->profiles.active || s->profiles.refused ||
+        p->local_slot >= s->cfg.slot_count || p->local_slot == s->cfg.local_slot)
+        return;
+    bit = 1u << p->local_slot;
+    if (!(s->profiles.occupied & bit)) return;
+    if (p->rb_epoch_id != s->profiles.qualification) {
+        s->profiles.refused = 1;
+        return;
+    }
+    if(p->rb_initiator==PROFILE_IDENTITY) {
+        const rnet_u32 words[3]={p->rb_mismatch_tick,p->rb_load_tick,p->rb_target_tick};
+        unsigned word;
+        if(!s->profiles.full_identity || p->rb_flags>2u || p->rb_corrected_slot) {
+            s->profiles.refused=1;return;
+        }
+        for(word=0;word<3;++word) {
+            const unsigned offset=p->rb_flags*12u+word*4u;
+            const rnet_u32 expected=offset<32u?profile_identity_word(s->profiles.identity+offset):0u;
+            if(words[word]!=expected) {s->profiles.refused=1;return;}
+        }
+        s->profiles.identity_parts[p->local_slot]|=(rnet_u8)(1u<<p->rb_flags);
+        profiles_choose(s);return;
+    }
+    if(p->rb_flags!=(rnet_u16)s->profiles.full_identity) {
+        s->profiles.refused=1;return;
+    }
+    if (p->rb_initiator == PROFILE_OFFER) {
+        RNetProfileCaps caps;
+        caps.cpu_features = p->rb_mismatch_tick;
+        caps.backends = p->rb_load_tick;
+        caps.profiles = p->rb_target_tick;
+        caps.architecture = p->rb_corrected_slot;
+        if (!(caps.profiles & 1u) || ((s->profiles.offers & bit) &&
+            memcmp(&caps, &s->profiles.caps[p->local_slot], sizeof(caps)) != 0)) {
+            s->profiles.refused = 1; /* changed offer: never renegotiate */
+            return;
+        }
+        s->profiles.caps[p->local_slot] = caps;
+        s->profiles.offers |= bit;
+        profiles_choose(s);
+    } else if (s->profiles.full_identity ? s->profiles.acks != 0u
+                                         : s->profiles.offers == s->profiles.occupied) {
+        if (p->rb_mismatch_tick != s->profiles.selected ||
+            p->rb_load_tick != s->profiles.transcript ||
+            p->rb_corrected_slot != 0u ||
+            !(p->rb_target_tick & bit) ||
+            (p->rb_target_tick & ~s->profiles.occupied)) {
+            s->profiles.refused = 1;
+            return;
+        }
+        if (!(s->profiles.acks & bit)) s->profiles.dirty = 1;
+        s->profiles.acks |= bit;
+        if (p->rb_target_tick & (1u << s->cfg.local_slot))
+            s->profiles.acknowledged_by |= bit;
+    }
+}
+
+static void profiles_drive(RNetSession *s)
+{
+    rnet_u64 now;
+    const RNetProfileCaps *c;
+    if (!s->profiles.active || s->profiles.refused || s->phase != RNET_PHASE_RUNNING)
+        return;
+    if (!s->profiles.dirty && s->profiles.acknowledged_by == s->profiles.occupied)
+        return;
+    now = session_now(s);
+    if (!s->profiles.dirty && s->profiles.last_tx && now - s->profiles.last_tx < 100u)
+        return;
+    c = &s->profiles.caps[s->cfg.local_slot];
+    rnet_session_send_rb_sync(s, s->profiles.qualification, c->cpu_features,
+        c->backends, c->profiles, (rnet_u8)c->architecture, PROFILE_OFFER,(rnet_u16)s->profiles.full_identity);
+    if(s->profiles.full_identity) {
+        unsigned part,word;
+        for(part=0;part<3;++part) {
+            rnet_u32 words[3]={0};
+            for(word=0;word<3;++word) {
+                const unsigned offset=part*12u+word*4u;
+                if(offset<32u)words[word]=profile_identity_word(s->profiles.identity+offset);
+            }
+            rnet_session_send_rb_sync(s,s->profiles.qualification,words[0],words[1],words[2],
+                0u,PROFILE_IDENTITY,(rnet_u16)part);
+        }
+    }
+    if (s->profiles.acks)
+        rnet_session_send_rb_sync(s, s->profiles.qualification, s->profiles.selected,
+            s->profiles.transcript, s->profiles.acks, 0u, PROFILE_ACK,(rnet_u16)s->profiles.full_identity);
+    s->profiles.last_tx = now ? now : 1u;
+    s->profiles.dirty = 0;
+}
+
+static int profiles_begin(RNetSession *s,rnet_u32 qualification,
+                           const RNetProfileCaps *caps,const rnet_u8 *identity)
+{
+    int i;
+    if (!s || !caps || !qualification || !(caps->profiles & 1u) ||
+        caps->architecture > 255u || s->is_observer || s->profiles.active ||
+        !rnet_config_slot_occupied(&s->cfg, s->cfg.local_slot) ||
+        s->phase != RNET_PHASE_IDLE || s->sim_tick != 0u) return -1;
+    for (i = 0; i < s->cfg.slot_count; ++i)
+        if (rnet_config_slot_occupied(&s->cfg, (rnet_u8)i))
+            s->profiles.occupied |= 1u << i;
+    s->profiles.active = 1;
+    s->profiles.qualification = qualification;
+    s->profiles.caps[s->cfg.local_slot] = *caps;
+    s->profiles.offers = 1u << s->cfg.local_slot;
+    if(identity) {
+        s->profiles.full_identity=1;memcpy(s->profiles.identity,identity,32);
+        s->profiles.identity_parts[s->cfg.local_slot]=7u;
+    }
+    s->profiles.dirty = 1;
+    profiles_choose(s);
+    return 0;
+}
+int rnet_session_profiles_begin(RNetSession *s,rnet_u32 qualification,const RNetProfileCaps *caps)
+{
+    return profiles_begin(s,qualification,caps,NULL);
+}
+int rnet_session_profiles_begin_full(RNetSession *s,rnet_u32 qualification,
+                                     const RNetProfileCaps *caps,const rnet_u8 identity[32])
+{
+    return identity?profiles_begin(s,qualification,caps,identity):-1;
+}
+
+int rnet_session_profiles_status(const RNetSession *s, rnet_u32 *profile,
+                                 rnet_u32 *transcript)
+{
+    if (!s || !s->profiles.active || s->profiles.refused) return -1;
+    if (s->profiles.acks != s->profiles.occupied) return 0;
+    if (profile) *profile = s->profiles.selected;
+    if (transcript) *transcript = s->profiles.transcript;
+    return 1;
+}
+
+int rnet_session_profiles_peer(const RNetSession *s, int seat, RNetProfileCaps *out)
+{
+    if (!s || !out || seat < 0 || seat >= s->cfg.slot_count ||
+        !(s->profiles.offers & (1u << seat))) return 0;
+    *out = s->profiles.caps[seat];
+    return 1;
+}
 
 /* An episode-control queue was full, so this datagram is refused. Said out
  * loud: the first one and every 64th after, so a storm cannot flood the log
@@ -387,6 +675,20 @@ static void rb_ctrl_note_drop(RNetSession *s, const char *what)
                 what, RNET_RB_CTRL_QUEUE, (unsigned)s->rb_ctrl_dropped);
     }
 }
+/* Episode-control datagrams are retransmitted until answered, and a host
+ * that is busy in an inline replay drains them only at present edges. With
+ * three peers each resending POST / SEAL_ROWS every pump, a 32-entry FIFO
+ * filled with copies of the same few messages and then refused the next new
+ * one (1,344 drops on a 4-seat WAN race). A retransmit of a message already
+ * waiting is therefore coalesced into it, and a full queue first sheds its
+ * oldest entry when that entry belongs to an older episode than the incoming
+ * one (the host would discard it on take anyway). */
+static int rb_epoch_before(rnet_u32 a, rnet_u32 b)
+{
+    return (rnet_s32)(a - b) < 0;
+}
+#define RB_Q_AT(tail, i) (((tail) + (i)) % RNET_RB_CTRL_QUEUE)
+
 static void send_input_bundle(RNetSession *s);
 static void apply_pending_delay(RNetSession *s);
 static void emit_delay_sync(RNetSession *s, rnet_u8 new_delay, rnet_u32 effective_tick);
@@ -507,8 +809,9 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
         memcpy(sample.bytes, frame->bytes, frame->size);
     }
     sample.valid = 1;
+    received_new(s,slot);
     rnet_ring_store(&s->remote_rings[slot], &sample);
-    if (s->cfg.slot_count > 2)
+    if (s->cfg.slot_count > 2 || s->local_inputs)
     {
         rnet_u32 next = s->remote_contiguous_ack[slot] + 1u;
         while (rnet_ring_get(&s->remote_rings[slot], next, &existing))
@@ -570,6 +873,8 @@ static void send_input_confirm_tick(RNetSession *s, rnet_u32 tick,
     s->confirm_last_sent_ms[tick % RNET_HISTORY_LENGTH] = now;
 }
 
+#include "rnet_experiment.inc"
+
 static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
 {
     int i;
@@ -583,6 +888,25 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
     {
         return;
     }
+    if (s->local_inputs && rnet_proto_is_state_probe_control(pkt->type) &&
+        pkt->input_epoch != s->input_epoch)
+    {
+        if (pkt->type == RNET_PKT_STATE_PROBE && pkt->local_slot == 0 &&
+            s->state_probe_answer.valid && pkt->input_epoch == s->state_probe_answer.epoch &&
+            (rnet_u16)(s->input_epoch - pkt->input_epoch) == 1u &&
+            pkt->state_op == s->state_probe_answer.op && pkt->state_slot == s->state_probe_answer.slot &&
+            pkt->state_total_size == s->state_probe_answer.size && pkt->state_payload_crc == s->state_probe_answer.crc)
+        {
+            rnet_u8 reply[64];
+            int n = rnet_proto_encode_state_probe_reply(reply,sizeof(reply),s->cfg.protocol_magic,
+                s->cfg.session_id,s->wire_slot,pkt->state_op,pkt->state_slot,
+                s->state_probe_answer.match,pkt->state_total_size,pkt->state_payload_crc);
+            if(n>0)send_raw_epoch(s,reply,n,pkt->input_epoch);
+        }
+        else if (pkt->type == RNET_PKT_STATE_PROBE_REPLY)
+            state_on_probe_reply(s,pkt); /* retained DONE receipt only */
+        return;
+    }
     switch (pkt->type)
     {
     case RNET_PKT_HELLO:
@@ -590,7 +914,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         {
             break;
         }
-        if (pkt->wire_version != RNET_WIRE_VERSION)
+        if (pkt->wire_version != session_wire_version(s))
         {
             /* A different wire (e.g. the 7-byte seal row) would misparse
              * mid-match: never link with it. */
@@ -599,7 +923,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
                         "recomp-net: peer slot %u speaks wire version %u, this "
                         "build %u — not linking (update both to the same build)\n",
                         (unsigned)pkt->local_slot, (unsigned)pkt->wire_version,
-                        (unsigned)RNET_WIRE_VERSION);
+                        (unsigned)session_wire_version(s));
             s->peer_wire_version_mismatch = pkt->wire_version ? pkt->wire_version : 0xFFu;
             break;
         }
@@ -609,7 +933,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
             s->phase = RNET_PHASE_READY;
         }
         /* Guest adopts host delay before RUNNING (host slot 0 is authoritative). */
-        if (s->cfg.local_slot != 0 && pkt->local_slot == 0)
+        if (!s->local_inputs && s->cfg.local_slot != 0 && pkt->local_slot == 0)
         {
             rnet_u8 hello_delay = pkt->delay;
             if (hello_delay >= 2 && hello_delay <= 20 && hello_delay != s->delay)
@@ -623,14 +947,13 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
                 }
                 else if (s->sim_tick > 0)
                 {
-                    static int delay_mismatch_logged;
-                    if (!delay_mismatch_logged)
+                    if (!s->delay_mismatch_logged)
                     {
                         fprintf(stderr,
                                 "recomp-net: HELLO delay mismatch local=%u peer=%u "
                                 "after RUNNING — not adopting\n",
                                 (unsigned)s->delay, (unsigned)hello_delay);
-                        delay_mismatch_logged = 1;
+                        s->delay_mismatch_logged = 1;
                     }
                 }
             }
@@ -678,11 +1001,14 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         {
             store_remote_frame(s, pkt->local_slot, &pkt->frames[i]);
         }
-        if (s->cfg.slot_count > 2 && pkt->local_slot < s->cfg.slot_count &&
-            pkt->ack_count == s->cfg.slot_count &&
+        if (pkt->local_slot < s->cfg.slot_count &&
+            ((s->cfg.slot_count > 2 && pkt->ack_count == s->cfg.slot_count) ||
+             (s->local_inputs && s->cfg.slot_count == 2)) &&
             rnet_config_slot_occupied(&s->cfg, pkt->local_slot))
         {
-            rnet_u32 ack = pkt->acks[s->cfg.local_slot];
+            /* Local two-peer play uses the existing scalar wire ACK, but
+             * credits a contiguous prefix, including after hard_resync. */
+            rnet_u32 ack = s->cfg.slot_count > 2 ? pkt->acks[s->cfg.local_slot] : pkt->ack_tick;
             if (!s->peer_ack_seen[pkt->local_slot] ||
                 (ack != 0xffffffffu &&
                  (s->peer_ack_tick[pkt->local_slot] == 0xffffffffu ||
@@ -698,6 +1024,7 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         }
         break;
     case RNET_PKT_DELAY_SYNC:
+        if (s->local_inputs) break;
         /* Immediate when already past effective_tick (or not RUNNING yet).
          * Otherwise queue so both peers commit on the same sim tick. */
         if (pkt->effective_tick <= s->sim_tick || s->phase != RNET_PHASE_RUNNING)
@@ -721,6 +1048,9 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         if (pkt->local_slot < s->cfg.slot_count)
         {
             rnet_u32 index = pkt->confirm_sim_tick % RNET_HISTORY_LENGTH;
+            if (!s->peer_history_valid[index][pkt->local_slot] ||
+                s->peer_history_tick[index][pkt->local_slot]!=pkt->confirm_sim_tick)
+                received_new(s,pkt->local_slot);
             s->peer_history_tick[index][pkt->local_slot] = pkt->confirm_sim_tick;
             s->peer_history_hash[index][pkt->local_slot] = pkt->confirm_hash;
             s->peer_history_valid[index][pkt->local_slot] = 1;
@@ -843,9 +1173,42 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         }
         break;
     case RNET_PKT_RB_SYNC:
+        if ((pkt->rb_initiator == 9u || pkt->rb_initiator == 10u) && experiment_echo_enabled(s))
+        {
+            experiment_echo_receive(s, pkt);
+            break;
+        }
+        if (pkt->rb_initiator == PROFILE_OFFER || pkt->rb_initiator == PROFILE_ACK ||
+            (pkt->rb_initiator == PROFILE_IDENTITY && s->profiles.full_identity))
+        {
+            profiles_receive(s, pkt);
+            break;
+        }
         if (s->rb_peer_slot >= 0 && (int)pkt->local_slot != s->rb_peer_slot)
         {
             break;
+        }
+        if (pkt->local_slot != s->wire_slot)
+        {
+            int i, dup = 0;
+            for (i = 0; i < s->rb_sync_count; ++i)
+            {
+                int k = RB_Q_AT(s->rb_sync_tail, i);
+                if (s->rb_sync_q[k].from == pkt->local_slot &&
+                    s->rb_sync_q[k].epoch_id == pkt->rb_epoch_id &&
+                    s->rb_sync_q[k].mismatch_tick == pkt->rb_mismatch_tick &&
+                    s->rb_sync_q[k].load_tick == pkt->rb_load_tick &&
+                    s->rb_sync_q[k].target_tick == pkt->rb_target_tick &&
+                    s->rb_sync_q[k].corrected_slot == pkt->rb_corrected_slot &&
+                    s->rb_sync_q[k].initiator == pkt->rb_initiator &&
+                    s->rb_sync_q[k].flags == pkt->rb_flags)
+                {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                break;
         }
         if (pkt->local_slot != s->wire_slot &&
             s->rb_sync_count < RNET_RB_CTRL_QUEUE)
@@ -867,6 +1230,35 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         }
         break;
     case RNET_PKT_RB_SEAL_ROWS:
+        if (pkt->local_slot != s->wire_slot)
+        {
+            int i, dup = 0;
+            for (i = 0; i < s->rb_seal_count; ++i)
+            {
+                int k = RB_Q_AT(s->rb_seal_tail, i);
+                if (s->rb_seal_q[k].from == pkt->local_slot &&
+                    s->rb_seal_q[k].epoch_id == pkt->rb_epoch_id &&
+                    s->rb_seal_q[k].mismatch_tick == pkt->rb_mismatch_tick &&
+                    s->rb_seal_q[k].target_tick == pkt->rb_target_tick &&
+                    s->rb_seal_q[k].slot == pkt->rb_slot &&
+                    s->rb_seal_q[k].row_begin == pkt->rb_row_begin &&
+                    s->rb_seal_q[k].row_count ==
+                        (pkt->rb_row_count > RNET_RB_SEAL_ROWS_CHUNK_MAX
+                             ? RNET_RB_SEAL_ROWS_CHUNK_MAX : pkt->rb_row_count))
+                {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                break;
+            while (s->rb_seal_count >= RNET_RB_CTRL_QUEUE &&
+                   rb_epoch_before(s->rb_seal_q[s->rb_seal_tail].epoch_id, pkt->rb_epoch_id))
+            {
+                s->rb_seal_tail = (s->rb_seal_tail + 1) % RNET_RB_CTRL_QUEUE;
+                s->rb_seal_count--;
+            }
+        }
         if (pkt->local_slot != s->wire_slot &&
             s->rb_seal_count < RNET_RB_CTRL_QUEUE)
         {
@@ -899,6 +1291,33 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         {
             break;
         }
+        if (pkt->local_slot != s->wire_slot)
+        {
+            int i, dup = 0;
+            for (i = 0; i < s->rb_base_count; ++i)
+            {
+                int k = RB_Q_AT(s->rb_base_tail, i);
+                if (s->rb_base_q[k].from == pkt->local_slot &&
+                    s->rb_base_q[k].epoch_id == pkt->rb_epoch_id &&
+                    s->rb_base_q[k].load_tick == pkt->rb_load_tick)
+                {
+                    s->rb_base_q[k].digest_master = pkt->rb_digest_master;
+                    s->rb_base_q[k].digest_a = pkt->rb_digest_a;
+                    s->rb_base_q[k].digest_b = pkt->rb_digest_b;
+                    s->rb_base_q[k].digest_c = pkt->rb_digest_c;
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                break;
+            while (s->rb_base_count >= RNET_RB_CTRL_QUEUE &&
+                   rb_epoch_before(s->rb_base_q[s->rb_base_tail].epoch_id, pkt->rb_epoch_id))
+            {
+                s->rb_base_tail = (s->rb_base_tail + 1) % RNET_RB_CTRL_QUEUE;
+                s->rb_base_count--;
+            }
+        }
         if (pkt->local_slot != s->wire_slot &&
             s->rb_base_count < RNET_RB_CTRL_QUEUE)
         {
@@ -921,6 +1340,32 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         if (s->rb_peer_slot >= 0 && (int)pkt->local_slot != s->rb_peer_slot)
         {
             break;
+        }
+        if (pkt->local_slot != s->wire_slot)
+        {
+            int i, dup = 0;
+            for (i = 0; i < s->rb_post_count; ++i)
+            {
+                int k = RB_Q_AT(s->rb_post_tail, i);
+                if (s->rb_post_q[k].from == pkt->local_slot &&
+                    s->rb_post_q[k].epoch_id == pkt->rb_epoch_id &&
+                    s->rb_post_q[k].target_tick == pkt->rb_target_tick)
+                {
+                    s->rb_post_q[k].digest_master = pkt->rb_digest_master;
+                    s->rb_post_q[k].input_digest = pkt->rb_input_digest;
+                    s->rb_post_q[k].match = pkt->rb_match;
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                break;
+            while (s->rb_post_count >= RNET_RB_CTRL_QUEUE &&
+                   rb_epoch_before(s->rb_post_q[s->rb_post_tail].epoch_id, pkt->rb_epoch_id))
+            {
+                s->rb_post_tail = (s->rb_post_tail + 1) % RNET_RB_CTRL_QUEUE;
+                s->rb_post_count--;
+            }
         }
         if (pkt->local_slot != s->wire_slot &&
             s->rb_post_count < RNET_RB_CTRL_QUEUE)
@@ -962,12 +1407,32 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
         }
         break;
     case RNET_PKT_RB_RESOLVED:
-        if (pkt->local_slot != s->wire_slot &&
-            s->rb_resolved_count < RNET_RB_CTRL_QUEUE)
+        if (pkt->local_slot != s->wire_slot)
         {
-            s->rb_resolved_q[s->rb_resolved_head] = pkt->rb_resolved_through;
-            s->rb_resolved_head = (s->rb_resolved_head + 1) % RNET_RB_CTRL_QUEUE;
-            s->rb_resolved_count++;
+            int i, merged = 0;
+            for (i = 0; i < s->rb_resolved_count; ++i)
+            {
+                int k = RB_Q_AT(s->rb_resolved_tail, i);
+                if (s->rb_resolved_q[k].from == pkt->local_slot)
+                {
+                    /* A watermark: a reordered older advert must not lower it. */
+                    if (rb_epoch_before(s->rb_resolved_q[k].through, pkt->rb_resolved_through))
+                        s->rb_resolved_q[k].through = pkt->rb_resolved_through;
+                    merged = 1;
+                    break;
+                }
+            }
+            if (!merged && s->rb_resolved_count < RNET_RB_CTRL_QUEUE)
+            {
+                s->rb_resolved_q[s->rb_resolved_head].through = pkt->rb_resolved_through;
+                s->rb_resolved_q[s->rb_resolved_head].from = pkt->local_slot;
+                s->rb_resolved_head = (s->rb_resolved_head + 1) % RNET_RB_CTRL_QUEUE;
+                s->rb_resolved_count++;
+            }
+            else if (!merged)
+            {
+                rb_ctrl_note_drop(s, "RB_RESOLVED");
+            }
         }
         break;
     default:
@@ -975,13 +1440,17 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
     }
 }
 
-static void send_raw(RNetSession *s, const rnet_u8 *buf, int len)
+static void send_raw_epoch(RNetSession *s, const rnet_u8 *buf, int len, rnet_u16 epoch)
 {
     rnet_u8 tagged[RNET_MAX_PACKET];
-    if (len >= 14 && rnet_proto_is_rb_control((rnet_u16)(buf[4] | (buf[5] << 8)))) {
+    rnet_u16 type;
+    if (!s || !buf || len <= 0) return;
+    type=len>=6?(rnet_u16)(buf[4] | (buf[5] << 8)):0;
+    if (len >= 14 && (rnet_proto_is_rb_control(type) ||
+        (s->local_inputs && rnet_proto_is_state_probe_control(type)))) {
         if ((size_t)len + 2 > sizeof(tagged)) return;
         memcpy(tagged, buf, (size_t)len);
-        len = rnet_proto_tag_rb_epoch(tagged, (size_t)len, sizeof(tagged), s->input_epoch);
+        len = rnet_proto_tag_rb_epoch(tagged, (size_t)len, sizeof(tagged), epoch);
         if (len <= 0) return;
         buf = tagged;
     }
@@ -990,7 +1459,12 @@ static void send_raw(RNetSession *s, const rnet_u8 *buf, int len)
     {
         return;
     }
-    (void)rnet_transport_send(&s->transport, buf, (size_t)len);
+    if (s->driver) ++s->driver->tx;
+    (void)session_send(s, buf, (size_t)len);
+}
+static void send_raw(RNetSession *s, const rnet_u8 *buf, int len)
+{
+    if(s)send_raw_epoch(s,buf,len,s->input_epoch);
 }
 
 /* Sender seat of a decoded packet, or -1 when the packet carries none.
@@ -1018,7 +1492,9 @@ static void pump_recv(RNetSession *s)
 
     while (guard-- > 0)
     {
-        n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
+        rnet_u64 received = 0;
+        n = s->idle ? rnet_idle_recv(s->idle, buf, &received) : 0;
+        if (!n) n = rnet_transport_recv(&s->transport, buf, sizeof(buf));
         if (n <= 0)
         {
             break;
@@ -1028,15 +1504,19 @@ static void pump_recv(RNetSession *s)
         {
             int from = packet_sender_slot(&pkt);
             rnet_transport_accept_pending_peer(&s->transport);
-            s->last_peer_rx_ms = session_now(s);
+            /* A buffered packet is not evidence of activity at dequeue time. */
+            if (!received) received = session_now(s);
+            if (received > s->last_peer_rx_ms) s->last_peer_rx_ms = received;
             if (from >= 0 && from < RNET_MAX_SLOTS && from != (int)s->wire_slot)
             {
-                s->peer_rx_ms[from] = s->last_peer_rx_ms ? s->last_peer_rx_ms : 1u;
+                if (received >= s->peer_rx_ms[from])
+                    s->peer_rx_ms[from] = received ? received : 1u;
             }
             s->packets_rx++;
             handle_decoded(s, &pkt);
         }
     }
+    if (s->driver) s->driver->full = guard < 0;
 }
 
 static int state_rx_any_active(const RNetSession *s)
@@ -1917,9 +2397,12 @@ static void state_on_probe(RNetSession *s, const RNetDecodedPacket *pkt)
 static void state_on_probe_reply(RNetSession *s, const RNetDecodedPacket *pkt)
 {
     rnet_u8 from = pkt->local_slot;
-    if (!s->state_probe_active || !s->state_probe_sender)
+    if (!s->state_probe_active || !s->state_probe_sender ||
+        (s->local_inputs && pkt->input_epoch != s->input_epoch))
     {
         if (s->state_probe_released_valid && pkt->state_probe_match && from != s->wire_slot &&
+            (!s->local_inputs || (from < s->cfg.slot_count && rnet_config_slot_occupied(&s->cfg,from) &&
+                                  pkt->input_epoch == s->state_probe_released_epoch)) &&
             pkt->state_op == s->state_probe_released_op && pkt->state_slot == s->state_probe_released_slot &&
             pkt->state_total_size == s->state_probe_released_size &&
             pkt->state_payload_crc == s->state_probe_released_crc)
@@ -1931,7 +2414,7 @@ static void state_on_probe_reply(RNetSession *s, const RNetDecodedPacket *pkt)
                                                        s->state_probe_released_crc);
             if (n > 0)
             {
-                send_raw(s, buf, n);
+                send_raw_epoch(s, buf, n, s->state_probe_released_epoch);
             }
         }
         return;
@@ -2003,6 +2486,7 @@ static void state_send_probe_done(RNetSession *s)
     s->state_probe_released_slot = s->state_probe_slot;
     s->state_probe_released_size = s->state_probe_size;
     s->state_probe_released_crc = s->state_probe_crc;
+    s->state_probe_released_epoch = s->input_epoch;
 }
 
 static void maybe_bootstrap(RNetSession *s)
@@ -2017,8 +2501,9 @@ static void maybe_bootstrap(RNetSession *s)
     {
         if (now - s->last_hello_ms >= 100ULL)
         {
-            len = rnet_proto_encode_hello(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
-                                          s->cfg.slot_count, s->delay);
+            len = rnet_proto_encode_hello_version(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
+                                                  s->wire_slot, s->cfg.slot_count, s->delay,
+                                                  session_wire_version(s));
             send_raw(s, buf, len);
             s->last_hello_ms = now;
         }
@@ -2107,7 +2592,7 @@ static void send_input_bundle(RNetSession *s)
     /* A new future tip is latency-sensitive and sends immediately. Repeated
      * pumps for the same tip are reliability retransmits, not new data. */
     if (s->last_input_tip_valid && s->last_input_tip == tip &&
-        now - s->last_input_ms < 8ULL)
+        now - s->last_input_ms < retry_interval(s,now,8))
     {
         return;
     }
@@ -2126,12 +2611,12 @@ static void send_input_bundle(RNetSession *s)
     /* Peer ACK of our tips: resend from ack+1 when they fell behind the
      * tip-redundancy window (WAN/TURN loss). Cap so one pump cannot emit
      * the whole 128-slot history. */
-    if (s->cfg.slot_count > 2)
+    if (s->cfg.slot_count > 2 || s->local_inputs)
     {
         rnet_u32 ack_lo = tip + 1u;
-        rnet_u32 max_back = (rnet_u32)RNET_HISTORY_LENGTH / 2u;
+        rnet_u32 max_back = s->local_inputs ? RNET_HISTORY_LENGTH : (rnet_u32)RNET_HISTORY_LENGTH / 2u;
         if (max_back < 32u) max_back = 32u;
-        if (max_back > 64u) max_back = 64u;
+        if (!s->local_inputs && max_back > 64u) max_back = 64u;
         for (slot = 0; slot < s->cfg.slot_count; ++slot)
         {
             rnet_u32 peer_lo;
@@ -2167,6 +2652,8 @@ static void send_input_bundle(RNetSession *s)
         &s->remote_rings[s->is_observer
                              ? 0
                              : ((s->cfg.local_slot + 1) % s->cfg.slot_count)]);
+    if (s->local_inputs)
+        ack = s->remote_contiguous_ack[(s->cfg.local_slot + 1) % s->cfg.slot_count];
     for (slot = 0; slot < s->cfg.slot_count; ++slot)
         ack_vector[slot] = s->remote_contiguous_ack[slot];
     t = lo;
@@ -2321,7 +2808,7 @@ static int prepare_wire_confirm(RNetSession *s, rnet_u32 wire, int force_send)
 
     now = session_now(s);
     if (force_send || s->confirm_last_sent_ms[index] == 0 ||
-        now - s->confirm_last_sent_ms[index] >= 4ULL)
+        now - s->confirm_last_sent_ms[index] >= retry_interval(s,now,4))
         send_input_confirm_tick(s, wire, hash);
     return 1;
 }
@@ -2375,7 +2862,7 @@ static void refresh_confirm_window(RNetSession *s, rnet_u32 play_wire, rnet_u32 
         if (s->published_valid[index] && s->published_tick[index] == w)
         {
             if (s->confirm_last_sent_ms[index] == 0 ||
-                now - s->confirm_last_sent_ms[index] >= 4ULL)
+                now - s->confirm_last_sent_ms[index] >= retry_interval(s,now,4))
                 send_input_confirm_tick(s, w, s->published_hash[index]);
         }
         else
@@ -2452,6 +2939,7 @@ void rnet_session_destroy(RNetSession *s)
     {
         return;
     }
+    rnet_idle_stop(&s->idle);
     state_clear(s);
     rnet_transport_shutdown(&s->transport);
     rnet_ice_agent_destroy(s->ice);
@@ -2473,6 +2961,7 @@ int rnet_session_start_lan(RNetSession *s, const char *bind_hostport, const char
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     if (rnet_transport_start_lan(&s->transport, bind_hostport, peer_hostport) != 0)
     {
         return -1;
@@ -2490,6 +2979,7 @@ int rnet_session_start_lan_hub(RNetSession *s, const char *bind_hostport)
     }
     /* Transport fan-out hub (lobby owner). Sim local_slot is independent —
      * seats may be reordered; guests still dial this peer's endpoint. */
+    rnet_idle_stop(&s->idle);
     if (rnet_transport_start_lan_hub(&s->transport, bind_hostport) != 0)
     {
         return -1;
@@ -2511,6 +3001,7 @@ int rnet_session_start_ice(RNetSession *s, const RNetIceConfig *ice)
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     local = *ice;
     if (s->ice != NULL)
     {
@@ -2540,6 +3031,21 @@ int rnet_session_start_ice(RNetSession *s, const RNetIceConfig *ice)
 #endif
 }
 
+int rnet_session_start_external(RNetSession *s, const RNetPacketTransport *transport)
+{
+    if (!s || s->phase != RNET_PHASE_IDLE || s->transport.mode != RNET_TRANSPORT_NONE ||
+        rnet_transport_start_external(&s->transport, transport) != 0)
+        return -1;
+    s->phase = RNET_PHASE_LINKING;
+    s->last_hello_ms = 0;
+    return 0;
+}
+
+int rnet_session_transport_failed(const RNetSession *s)
+{
+    return s && s->transport.mode == RNET_TRANSPORT_EXTERNAL && s->transport.external_failed;
+}
+
 int rnet_session_start_ice_hub(RNetSession *s, const RNetIceConfig *ice, rnet_u32 guest_slot_mask)
 {
 #if !defined(RNET_ENABLE_ICE)
@@ -2563,6 +3069,7 @@ int rnet_session_start_ice_hub(RNetSession *s, const RNetIceConfig *ice, rnet_u3
     {
         return -1;
     }
+    rnet_idle_stop(&s->idle);
     local = *ice;
     local.bind_port = 0;   /* never a fixed port: N agents on one port collide */
     local.controlling = 0; /* host answers; guests offer */
@@ -2633,6 +3140,7 @@ fail:
 static void session_ice_reset_transport(RNetSession *s)
 {
     int i;
+    rnet_idle_stop(&s->idle);
     if (s->ice != NULL)
     {
         rnet_ice_agent_destroy(s->ice);
@@ -2846,11 +3354,21 @@ do_fallback:
 }
 #endif
 
-void rnet_session_pump(RNetSession *s)
+static void pump_foreground(RNetSession *s)
 {
     if (s == NULL)
     {
         return;
+    }
+    if (s->transport.mode == RNET_TRANSPORT_EXTERNAL)
+    {
+        if (s->transport.external_failed ||
+            (s->transport.external.pump && s->transport.external.pump(s->transport.external.ctx) < 0))
+        {
+            s->transport.external_failed = 1;
+            s->phase = RNET_PHASE_IDLE;
+            return;
+        }
     }
     if (s->ice_hub_mask != 0u)
     {
@@ -2903,7 +3421,10 @@ void rnet_session_pump(RNetSession *s)
         }
     }
     pump_recv(s);
+    if (rnet_session_transport_failed(s)) { s->phase = RNET_PHASE_IDLE; return; }
     maybe_bootstrap(s);
+    profiles_drive(s);
+    experiment_echo_drive(s);
     if (s->state_probe_active)
     {
         state_drive_probe(s);
@@ -2929,8 +3450,9 @@ void rnet_session_pump(RNetSession *s)
         if (now - s->last_hello_ms >= 250ULL)
         {
             rnet_u8 buf[RNET_MAX_PACKET];
-            int len = rnet_proto_encode_hello(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
-                                              s->wire_slot, s->cfg.slot_count, s->delay);
+            int len = rnet_proto_encode_hello_version(buf, sizeof(buf), s->cfg.protocol_magic,
+                                                      s->cfg.session_id, s->wire_slot, s->cfg.slot_count,
+                                                      s->delay, session_wire_version(s));
             send_raw(s, buf, len);
             s->last_hello_ms = now;
         }
@@ -2945,6 +3467,39 @@ void rnet_session_pump(RNetSession *s)
         {
             emit_delay_sync(s, s->delay_pending_value, s->delay_pending_effective);
         }
+    }
+}
+
+void rnet_session_manage_rollback(RNetSession *s, rnet_u32 peers)
+{
+    s->rollback_peers = peers;
+}
+
+/* Only the built-in transports can be handed off. A custom session clock
+ * is caller-owned (for example a deterministic playback or a unit test).
+ * Start after negotiation, so the peer addresses and wire version are final. */
+void rnet_session_pump(RNetSession *s)
+{
+    if (!s) return;
+    rnet_idle_enter(s->idle);
+    pump_foreground(s);
+    rnet_idle_leave(s->idle);
+    if (s->idle || !s->rollback_peers || s->phase != RNET_PHASE_RUNNING ||
+        s->host.now_ms || s->driver || s->idle_failed ||
+        s->transport.mode == RNET_TRANSPORT_NONE ||
+        s->transport.mode == RNET_TRANSPORT_EXTERNAL) return;
+    rnet_u8 hello[RNET_MAX_PACKET];
+    int len = rnet_proto_encode_hello_version(hello, sizeof(hello), s->cfg.protocol_magic,
+                  s->cfg.session_id, s->wire_slot, s->cfg.slot_count, s->delay,
+                  session_wire_version(s));
+    s->idle = rnet_idle_start(&s->transport, s->cfg.protocol_magic, s->cfg.session_id,
+                              hello, len);
+    if (!s->idle) {
+        s->idle_failed = 1;
+        fprintf(stderr, "recomp-net: rollback worker unavailable, using foreground networking\n");
+    } else {
+        fprintf(stderr, "recomp-net: rollback network worker active (peers=0x%x, silence floor=%u ms)\n",
+                (unsigned)s->rollback_peers, RNET_ROLLBACK_SILENCE_MS);
     }
 }
 
@@ -2982,10 +3537,15 @@ int rnet_session_try_admit(RNetSession *s, rnet_u32 sim_tick)
     rnet_u32 hash;
     rnet_u8 slot;
 
-    if ((s == NULL) || (s->phase != RNET_PHASE_RUNNING))
+    if ((s == NULL) || (s->phase != RNET_PHASE_RUNNING) || rnet_session_transport_failed(s))
     {
         if (s)
             note_admit_stall(s, RNET_ADMIT_NOT_RUNNING);
+        return 0;
+    }
+    if (s->profiles.active && rnet_session_profiles_status(s, NULL, NULL) != 1)
+    {
+        note_admit_stall(s, RNET_ADMIT_NOT_RUNNING);
         return 0;
     }
     if (s->state_stall_sim && (state_any_active(s) || s->state_probe_active))
@@ -3018,6 +3578,7 @@ int rnet_session_try_admit(RNetSession *s, rnet_u32 sim_tick)
         {
             memset(&local_future, 0, sizeof(local_future));
             s->host.sample_local(sim_tick, &local_future, s->host.ctx);
+            experiment_canonicalize(s, &local_future);
             local_future.tick = sample_wire;
             local_future.valid = 1;
             if (local_future.size > RNET_INPUT_MAX)
@@ -3025,6 +3586,7 @@ int rnet_session_try_admit(RNetSession *s, rnet_u32 sim_tick)
                 local_future.size = RNET_INPUT_MAX;
             }
             rnet_ring_store(&s->local_ring, &local_future);
+            experiment_sample_stamp(s, sample_wire);
         }
 
         send_input_bundle(s);
@@ -3275,9 +3837,9 @@ int rnet_session_send_bye(RNetSession *s)
         return -1;
     }
     /* Best-effort: send a few times so a single loss doesn't leave peer hanging. */
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
-    (void)rnet_transport_send(&s->transport, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
+    (void)session_send(s, buf, (size_t)n);
     return 0;
 }
 
@@ -3294,6 +3856,9 @@ int rnet_session_peer_disconnected(const RNetSession *s, rnet_u64 timeout_ms)
     {
         return 1;
     }
+    if (s->idle && s->phase == RNET_PHASE_RUNNING)
+        return rnet_idle_disconnected(s->idle, s->peer_rx_ms, s->rollback_peers,
+                                      timeout_ms, rnet_os_monotonic_ms());
     if (timeout_ms == 0)
     {
         return 0;
@@ -3517,7 +4082,7 @@ rnet_u32 rnet_session_sim_tick(const RNetSession *s)
 
 int rnet_session_is_running(const RNetSession *s)
 {
-    return (s != NULL && s->phase == RNET_PHASE_RUNNING) ? 1 : 0;
+    return (s != NULL && s->phase == RNET_PHASE_RUNNING && !rnet_session_transport_failed(s)) ? 1 : 0;
 }
 
 RNetIceState rnet_session_ice_state(const RNetSession *s)
@@ -3569,7 +4134,7 @@ void rnet_session_get_stats(const RNetSession *s, RNetSessionStats *out)
     out->delay = s->delay;
     out->local_slot = s->cfg.local_slot;
     out->slot_count = s->cfg.slot_count;
-    out->is_running = (s->phase == RNET_PHASE_RUNNING) ? 1 : 0;
+    out->is_running = rnet_session_is_running(s);
     out->peer_gone = s->peer_gone;
     out->input_desync = s->input_desync;
     out->desync_tick = s->desync_tick;
@@ -3678,7 +4243,13 @@ void rnet_session_get_stats(const RNetSession *s, RNetSessionStats *out)
     } else
 #endif
     {
-        snprintf(out->ice_path, sizeof(out->ice_path), "lan");
+        if (s->transport.mode == RNET_TRANSPORT_EXTERNAL)
+        {
+            const char *paths[] = {"unknown", "direct", "hub", "relay"};
+            snprintf(out->ice_path, sizeof(out->ice_path), "%s",
+                     s->transport.external_failed ? "failed" : paths[s->transport.external.path]);
+        }
+        else snprintf(out->ice_path, sizeof(out->ice_path), "lan");
     }
 }
 
@@ -3709,7 +4280,7 @@ int rnet_session_state_probe(RNetSession *s, rnet_u8 op, rnet_u8 slot, rnet_u32 
     }
 
     state_probe_clear(s);
-    s->state_probe_released_valid = 0;
+    if(!s->local_inputs)s->state_probe_released_valid = 0;
     s->state_probe_active = 1;
     s->state_probe_sender = 1;
     s->state_probe_expect_mask = expect;
@@ -3824,6 +4395,12 @@ int rnet_session_state_probe_reply(RNetSession *s, int match)
         return -1;
     }
     send_raw(s, buf, n);
+    if(s->local_inputs && s->state_probe_size == 0) {
+        s->state_probe_answer.valid=1;s->state_probe_answer.epoch=s->input_epoch;
+        s->state_probe_answer.op=s->state_probe_op;s->state_probe_answer.slot=s->state_probe_slot;
+        s->state_probe_answer.match=match?1u:0u;s->state_probe_answer.size=s->state_probe_size;
+        s->state_probe_answer.crc=s->state_probe_crc;
+    }
     s->state_probe_pending = 0;
     s->state_probe_match = match ? 1 : 0;
     if (s->state_probe_size == 0)
@@ -4396,6 +4973,7 @@ int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
                 if (s->host.sample_local)
                 {
                     s->host.sample_local(sim_tick, &local_future, s->host.ctx);
+                    experiment_canonicalize(s, &local_future);
                 }
                 local_future.valid = 1;
                 if (local_future.size > RNET_INPUT_MAX)
@@ -4406,6 +4984,7 @@ int rnet_session_prepare_local_tip(RNetSession *s, rnet_u32 sim_tick)
             }
             local_future.tick = w;
             rnet_ring_store(&s->local_ring, &local_future);
+            experiment_sample_stamp(s, w);
         }
     }
     send_input_bundle(s);
@@ -4768,7 +5347,7 @@ int rnet_session_send_modset(RNetSession *s, const char *text)
     {
         return -1;
     }
-    rnet_transport_send(&s->transport, buf, (size_t)n);
+    session_send(s, buf, (size_t)n);
     return 0;
 }
 
@@ -4804,7 +5383,7 @@ int rnet_session_send_modset_ack(RNetSession *s, rnet_u8 status,
     {
         return -1;
     }
-    rnet_transport_send(&s->transport, buf, (size_t)n);
+    session_send(s, buf, (size_t)n);
     return 0;
 }
 
@@ -4863,8 +5442,32 @@ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through)
     if (s == NULL || s->rb_resolved_count <= 0)
         return 0;
     if (resolved_through)
-        *resolved_through = s->rb_resolved_q[s->rb_resolved_tail];
+        *resolved_through = s->rb_resolved_q[s->rb_resolved_tail].through;
+    s->rb_last_from = s->rb_resolved_q[s->rb_resolved_tail].from;
     s->rb_resolved_tail = (s->rb_resolved_tail + 1) % RNET_RB_CTRL_QUEUE;
     s->rb_resolved_count--;
     return 1;
+}
+
+int rnet_driver_bind(RNetSession *s,RNetDriverCounters *c) {
+    if (!s || (c && (s->driver || s->transport.mode!=RNET_TRANSPORT_EXTERNAL ||
+                     s->host.now_ms || s->host.on_signal || s->local_inputs))) return 0;
+    s->driver=c;
+    return 1;
+}
+
+RNetDriverStatus rnet_driver_snapshot(RNetSession *s,rnet_u64 timeout) {
+    RNetDriverStatus st={0};
+    st.phase=s->phase;
+    st.tick=s->sim_tick;
+    st.rx=s->packets_rx;
+    st.tx=s->driver->tx;
+    st.running=rnet_session_is_running(s);
+    st.profiles=s->profiles.active ? rnet_session_profiles_status(s,&st.profile,&st.transcript) : 1;
+    st.failed=rnet_session_transport_failed(s);
+    st.desync=rnet_session_input_desync(s,&st.desync_tick,&st.local_hash,&st.remote_hash);
+    st.mismatch=rnet_session_peer_wire_version_mismatch(s);
+    st.gone=rnet_session_peer_gone_mask(s);
+    st.silent=rnet_session_disconnected_peers(s,timeout)&~st.gone;
+    return st;
 }

@@ -29,7 +29,13 @@ typedef struct HiPeer {
     char last_report[8];
     rnet_u64 report_due_ms;
     rnet_u64 retry_at_ms;
+    /* Round trip over this agent once it is linked (-1 until measured). */
+    int rtt_ms;
+    rnet_u64 ping_due_ms;
+    int force_relay;
 } HiPeer;
+
+static void hi_rtt_pump(HiPeer *p, rnet_u64 now);
 
 struct RNetHostIce {
     int role; /* 0 idle, 1 host, 2 guest */
@@ -42,6 +48,10 @@ struct RNetHostIce {
     int stun_set;      /* view said something about STUN (even "") */
     unsigned short stun_port;
     char bind_address[64];
+    char turn_host[128], turn_user[192], turn_pass[128];
+    unsigned short turn_port;
+    int force_relay;
+    int turn_changed; /* set by rnet_host_ice_set_turn, applied by update */
     char host_pid[RNET_HOST_ICE_ID_LEN]; /* guest: the one sender we accept */
     unsigned rejected;
     unsigned reports_sent;
@@ -99,6 +109,65 @@ void rnet_host_ice_destroy_agent(RNetIceAgent *agent)
     rnet_ice_agent_destroy(agent);
 }
 
+int rnet_host_ice_agent_send(RNetIceAgent *agent, const rnet_u8 *bytes, size_t len)
+{
+    if (!agent || !bytes || !len || rnet_ice_agent_state(agent) != RNET_ICE_STATE_COMPLETED)
+        return -1;
+    return rnet_ice_agent_send(agent, bytes, len);
+}
+
+int rnet_host_ice_agent_recv(RNetIceAgent *agent, rnet_u8 *bytes, size_t capacity)
+{
+    size_t len = 0;
+    if (!agent || !bytes || !capacity || rnet_ice_agent_state(agent) == RNET_ICE_STATE_FAILED)
+        return -1;
+    if (rnet_ice_agent_recv(agent, bytes, capacity, &len) != 0) return 0;
+    return len <= capacity ? (int)len : -1;
+}
+
+int rnet_host_ice_agent_pump(RNetIceAgent *agent)
+{
+    if (!agent) return -1;
+    rnet_ice_agent_poll(agent);
+    return rnet_ice_agent_state(agent) == RNET_ICE_STATE_FAILED ? -1 : 0;
+}
+int rnet_host_ice_agent_info(const RNetIceAgent *agent,RNetHostIceAgentInfo *out)
+{
+    if(!out)return 0;
+    memset(out,0,sizeof(*out));
+    if(!agent)return 0;
+    out->state=(int)rnet_ice_agent_state(agent);
+    out->received_drops=rnet_ice_agent_recv_drops(agent);
+    rnet_ice_agent_selected_info(agent,out->path,sizeof(out->path),NULL,0,NULL,0);
+    return 1;
+}
+
+int rnet_host_ice_set_turn(RNetHostIce *h, const char *host, unsigned short port,
+                           const char *user, const char *pass, int force_relay)
+{
+    const char *th, *tu, *tp;
+    int enabled, changed;
+    if (h == NULL)
+        return -1;
+    enabled = host && host[0] && user && user[0] && pass && pass[0];
+    th = enabled ? host : ""; tu = enabled ? user : ""; tp = enabled ? pass : "";
+    if (strlen(th) >= sizeof(h->turn_host) || strlen(tu) >= sizeof(h->turn_user) ||
+        strlen(tp) >= sizeof(h->turn_pass))
+        return -1;
+    if (!enabled) { port = 0; force_relay = 0; }
+    changed = strcmp(h->turn_host, th) || strcmp(h->turn_user, tu) || strcmp(h->turn_pass, tp) ||
+              h->turn_port != port || h->force_relay != !!force_relay;
+    if (!changed)
+        return 0;
+    snprintf(h->turn_host, sizeof(h->turn_host), "%s", th);
+    snprintf(h->turn_user, sizeof(h->turn_user), "%s", tu);
+    snprintf(h->turn_pass, sizeof(h->turn_pass), "%s", tp);
+    h->turn_port = port;
+    h->force_relay = !!force_relay;
+    h->turn_changed = 1;
+    return 0;
+}
+
 int rnet_host_ice_sig_is_ours(int wire_type)
 {
     return wire_type > RNET_LOBBY_SIG_HOSTICE_BASE && wire_type <= RNET_LOBBY_SIG_HOSTICE_BASE + 6;
@@ -120,8 +189,7 @@ static void emit_cb(const RNetSignal *msg, void *user)
                          h->ctx);
 }
 
-/* Build (or rebuild) the agent for a peer. Never TURN, never force_relay,
- * never a fixed port. */
+/* Build (or rebuild) only an uncompleted negotiation. Never a fixed port. */
 static int peer_build_agent(RNetHostIce *h, HiPeer *p, int controlling)
 {
     RNetIceConfig cfg;
@@ -137,11 +205,17 @@ static int peer_build_agent(RNetHostIce *h, HiPeer *p, int controlling)
     cfg.bind_address = h->bind_address[0] ? h->bind_address : NULL;
     cfg.bind_port = 0;
     cfg.controlling = (rnet_u8)(controlling ? 1 : 0);
-    cfg.force_relay = 0;
+    cfg.turn_host = h->turn_host[0] ? h->turn_host : NULL;
+    cfg.turn_port = h->turn_port;
+    cfg.turn_user = h->turn_user[0] ? h->turn_user : NULL;
+    cfg.turn_pass = h->turn_pass[0] ? h->turn_pass : NULL;
+    cfg.force_relay = (rnet_u8)(h->force_relay || p->force_relay);
     p->agent = rnet_ice_agent_create(&cfg, emit_cb, p);
     if (p->agent == NULL)
         return -1;
     p->created_ms = rnet_os_monotonic_ms();
+    p->rtt_ms = -1;
+    p->ping_due_ms = 0;
     p->last_report[0] = '\0';
     p->report_due_ms = 0;
     p->retry_at_ms = 0;
@@ -173,7 +247,7 @@ static void apply(RNetHostIce *h, HiPeer *p, const RNetSignal *sig)
             return;
         if (gen == p->gen)
             return; /* a repeat of the SDP this agent already answered */
-        /* A new negotiation id is a fresh offerer (seat move, retry): answer it
+        /* A new negotiation id is a fresh offerer (retry): answer it
          * with a fresh agent, never by renegotiating a live one. */
         if (p->gen != 0 && peer_build_agent(h, p, 0) != 0)
             return;
@@ -279,7 +353,8 @@ static void guest_report(RNetHostIce *h, HiPeer *p, rnet_u64 now)
             const char *ice = NULL;
             path[0] = '\0';
             rnet_ice_agent_selected_info(p->agent, path, sizeof(path), NULL, 0, NULL, 0);
-            if (!strcmp(path, "host") || !strcmp(path, "srflx") || !strcmp(path, "prflx"))
+            if (!strcmp(path, "host") || !strcmp(path, "srflx") || !strcmp(path, "prflx") ||
+                !strcmp(path, "relay"))
                 ice = path;
             if (send_report(h, "direct", ice) == 0) {
                 snprintf(p->last_report, sizeof(p->last_report), "direct");
@@ -289,7 +364,15 @@ static void guest_report(RNetHostIce *h, HiPeer *p, rnet_u64 now)
         return;
     }
     if (st == RNET_ICE_STATE_FAILED ||
+        (h->turn_host[0] && !p->force_relay && !h->force_relay &&
+         now >= p->created_ms && now - p->created_ms >= 5000u) ||
         (now >= p->created_ms && now - p->created_ms > HI_CONNECT_TIMEOUT_MS)) {
+        if (h->turn_host[0] && !p->force_relay && !h->force_relay) {
+            const int g = next_gen(p->gen);
+            p->force_relay = 1;
+            if (peer_build_agent(h, p, 1) == 0) p->gen = g;
+            return;
+        }
         if (p->retry_at_ms == 0) {
             if (strcmp(p->last_report, "fail") != 0 && send_report(h, "fail", NULL) == 0)
                 snprintf(p->last_report, sizeof(p->last_report), "fail");
@@ -331,6 +414,17 @@ void rnet_host_ice_update(RNetHostIce *h, const RNetHostIceView *v)
     snprintf(h->stun_host, sizeof(h->stun_host), "%s", v->stun_host ? v->stun_host : "");
     h->stun_port = v->stun_port;
     snprintf(h->bind_address, sizeof(h->bind_address), "%s", v->bind_address ? v->bind_address : "");
+    if (h->turn_changed) {
+        h->turn_changed = 0;
+        for (i = 0; i < RNET_HOST_ICE_MAX_PEERS; ++i) {
+            HiPeer *p = &h->peer[i];
+            if (!p->used || !p->agent || rnet_ice_agent_is_frozen(p->agent)) continue;
+            if (h->role == 2) p->gen = next_gen(p->gen);
+            else p->gen = 0;
+            p->force_relay = 0;
+            (void)peer_build_agent(h, p, h->role == 2);
+        }
+    }
     {
         /* Test aids (documented in host_ice.h), so a loopback test can drive the
          * real lobby client without a network. */
@@ -348,7 +442,9 @@ void rnet_host_ice_update(RNetHostIce *h, const RNetHostIceView *v)
     if (h->role == 2 && v->peer_count > 0 && v->peers[0].player_id != NULL)
         snprintf(h->host_pid, sizeof(h->host_pid), "%s", v->peers[0].player_id);
 
-    /* Remove agents whose peer left, moved, or (guest) whose own seat moved. */
+    /* A link belongs to player identities, not seats. Moving either endpoint
+     * only changes routing metadata; replacing one end would discard its ICE
+     * credentials while the other end still owns the live negotiation. */
     for (i = 0; i < RNET_HOST_ICE_MAX_PEERS; ++i) {
         HiPeer *p = &h->peer[i];
         int keep = 0;
@@ -356,8 +452,15 @@ void rnet_host_ice_update(RNetHostIce *h, const RNetHostIceView *v)
             continue;
         for (j = 0; j < v->peer_count; ++j) {
             const RNetHostIcePeer *w = &v->peers[j];
-            if (w->player_id != NULL && strcmp(w->player_id, p->pid) == 0 && w->slot == p->slot &&
-                (h->role == 1 || v->local_slot == p->local_slot)) {
+            if (w->player_id != NULL && w->slot >= 0 && strcmp(w->player_id, p->pid) == 0) {
+                if (p->slot != w->slot || p->local_slot != v->local_slot) {
+                    p->slot = w->slot;
+                    p->local_slot = v->local_slot;
+                    /* A seat change may precede its lobby_update. Only replay
+                     * held signals attributed to the new authoritative seat. */
+                    replay_hold(h, p);
+                    p->report_due_ms = 0;
+                }
                 keep = 1;
                 break;
             }
@@ -405,12 +508,82 @@ void rnet_host_ice_update(RNetHostIce *h, const RNetHostIceView *v)
         if (!p->used || p->agent == NULL)
             continue;
         rnet_ice_agent_poll(p->agent);
-        if (rnet_ice_agent_state(p->agent) == RNET_ICE_STATE_COMPLETED)
+        if (rnet_ice_agent_state(p->agent) == RNET_ICE_STATE_COMPLETED) {
             rnet_ice_agent_freeze(p->agent); /* linked: no later signal rebuilds it */
+            hi_rtt_pump(p, now);
+        }
         if (h->role == 2)
             guest_report(h, p, now);
     }
     rnet_sig_hold_expire(&h->hold, now, HI_HOLD_MAX_AGE_MS);
+}
+
+/* Waiting-room latency over the linked agent itself. The lobby's own figure
+ * is a ping through the lobby server's WebSocket (rnet_lobby_member_latency_ms
+ * fell back to nothing else), so two peers on one machine read ~100 ms while
+ * their link is loopback. Nothing else reads these agents before launch; the
+ * match session that adopts them drops a stray ping, which does not decode
+ * with its protocol magic. */
+#define HI_RTT_MAGIC "RNETHP1"
+#define HI_RTT_MAGIC_LEN 7
+#define HI_RTT_PING_MS 1000u
+static void hi_rtt_send(HiPeer *p, char kind, unsigned long long ts, unsigned hold)
+{
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%s%c%llu %u", HI_RTT_MAGIC, kind, ts, hold);
+    if (n > 0 && (size_t)n < sizeof(buf))
+        (void)rnet_ice_agent_send(p->agent, (const rnet_u8 *)buf, (size_t)n);
+}
+static void hi_rtt_pump(HiPeer *p, rnet_u64 now)
+{
+    rnet_u8 buf[64];
+    size_t n = 0;
+    rnet_u64 arrival = 0;
+    /* Both ends pump at the launcher's frame rate, so a reply sent on the
+     * next pump and read on the one after that counted up to two frames of
+     * waiting as latency (~25 ms between two instances on one machine). Time
+     * from the datagram's arrival on libjuice's thread, and have the replier
+     * report how long it held the ping, so the figure is the link's. */
+    while (rnet_ice_agent_recv_at(p->agent, buf, sizeof(buf) - 1, &n, &arrival) == 0 && n > 0) {
+        unsigned long long ts;
+        unsigned long hold = 0;
+        char *end;
+        if (n <= HI_RTT_MAGIC_LEN || memcmp(buf, HI_RTT_MAGIC, HI_RTT_MAGIC_LEN) != 0)
+            continue;
+        buf[n] = '\0';
+        ts = strtoull((const char *)buf + HI_RTT_MAGIC_LEN + 1, &end, 10);
+        if (end && *end == ' ')
+            hold = strtoul(end + 1, NULL, 10);
+        if (buf[HI_RTT_MAGIC_LEN] == 'P') {
+            hi_rtt_send(p, 'Q', ts, now >= arrival ? (unsigned)(now - arrival) : 0u);
+        } else if (buf[HI_RTT_MAGIC_LEN] == 'Q' && ts <= arrival && arrival - ts < 60000u) {
+            rnet_u64 span = arrival - ts;
+            int ms = (int)(span > hold ? span - hold : 0);
+            /* Light smoothing: one late reply should not jump the readout. */
+            p->rtt_ms = p->rtt_ms < 0 ? ms : (p->rtt_ms * 3 + ms + 2) / 4;
+        }
+    }
+    if (now >= p->ping_due_ms) {
+        hi_rtt_send(p, 'P', (unsigned long long)rnet_os_monotonic_ms(), 0u);
+        p->ping_due_ms = now + HI_RTT_PING_MS;
+    }
+}
+
+int rnet_host_ice_peer_rtt_ms(const RNetHostIce *h, int slot)
+{
+    int i;
+    if (h == NULL)
+        return -1;
+    for (i = 0; i < RNET_HOST_ICE_MAX_PEERS; ++i) {
+        const HiPeer *p = &h->peer[i];
+        if (!p->used || p->agent == NULL)
+            continue;
+        /* Host: one agent per guest seat. Guest: its one agent, which serves
+         * the host's seat. Either way, the row of the peer at the far end. */
+        if (p->slot == slot)
+            return p->rtt_ms;
+    }
+    return -1;
 }
 
 void rnet_host_ice_status(const RNetHostIce *h, RNetHostIceStatus *out)

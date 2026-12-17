@@ -67,6 +67,7 @@
 #include "recomp_net/input.h"
 #include "recomp_net/rollback.h"
 #include "recomp_net/session.h"
+#include "recomp_net/telemetry.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -227,16 +228,45 @@ typedef struct RNetRbDriverConfig
      * would have passed them. Appended last so a zeroed config keeps the old
      * behaviour. */
     uint16_t inject_flip_bits;
+    /* All button/axis bits are exact digital input; no analog deadbands.
+     * The host must include this session-fixed choice in its input contract. */
+    uint8_t strict_inputs;
 } RNetRbDriverConfig;
 
 typedef struct RNetRbDriver RNetRbDriver;
 
 RNetRbDriver *rnet_rb_driver_create(void);
 void rnet_rb_driver_destroy(RNetRbDriver *d);
+/* Opt-ins. With none set (the default) the driver behaves exactly as before
+ * these were added: no telemetry allocation or timing, no path echo, the
+ * advisory two-seat chain-fork log, and corrections decided on buttons and the
+ * left stick only.
+ *   TELEMETRY           match report counters, and the session's path echo
+ *                       (rnet_session_enable_telemetry).
+ *   TELEMETRY_RING      also retain RNET_TELEMETRY_TICKS per-tick rows
+ *                       (about 3.7 MB). Development builds only; requires
+ *                       TELEMETRY.
+ *   STRICT_CORRECTIONS  a two-seat confirmed chain fork that outlives the
+ *                       settle time refuses the match ("confirmed_state_desync")
+ *                       instead of the advisory log; a right-axis or
+ *                       controller-mode difference always rewinds.
+ * Set before start(); survives start()'s cold reset like the identity.
+ * Returns 0, or -1 when started or for unknown/inconsistent bits. */
+#define RNET_RB_DRIVER_TELEMETRY           (1u << 0)
+#define RNET_RB_DRIVER_TELEMETRY_RING      (1u << 1)
+#define RNET_RB_DRIVER_STRICT_CORRECTIONS  (1u << 2)
+int rnet_rb_driver_set_options(RNetRbDriver *d, uint32_t options);
+uint32_t rnet_rb_driver_options(const RNetRbDriver *d);
+/* NULL / 0 unless RNET_RB_DRIVER_TELEMETRY. Retained until destroy or next
+ * start, including after shutdown. */
+const RNetTelemetry *rnet_rb_driver_telemetry(const RNetRbDriver *d);
+size_t rnet_rb_driver_report(const RNetRbDriver *, char *out, size_t capacity);
 
 /* Identity and mod set are properties of the PROCESS, not of a match: they
  * survive start()'s cold reset. Set them before start(). Fingerprints are
- * opaque and compared for equality; 0 = not supplied. */
+ * opaque and compared for equality. Supply 0 for an unused fingerprint.
+ * A driver that supplies an identity waits for every occupied peer before
+ * the first simulated tick. */
 void rnet_rb_driver_set_identity(RNetRbDriver *d, uint32_t build_fp, uint32_t content_fp);
 void rnet_rb_driver_set_modset(RNetRbDriver *d, const char *text, RNetRbModSetCheckFn check,
                                RNetRbModSetAdoptFn adopt);
@@ -248,6 +278,13 @@ void rnet_rb_driver_set_modset(RNetRbDriver *d, const char *text, RNetRbModSetCh
  * seat. Returns 1 on success; 0 with a logged reason otherwise.
  */
 int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const RNetRbHost *host);
+
+/* Start with a consumer-selected default snapshot interval in ticks.
+ * Zero selects the standard default of one tick. Values 1..16 are valid.
+ * SNAP_INTERVAL overrides this default through the existing environment
+ * lookup and range checks. */
+int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDriverConfig *cfg,
+                                                const RNetRbHost *host, uint32_t default_interval);
 void rnet_rb_driver_shutdown(RNetRbDriver *d);
 
 /*
@@ -287,6 +324,11 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d);
  * every peer's marker; by then no episode either side opened can still be
  * unanswered, so the two ledgers balance by construction. Live keeps running
  * throughout: the host keeps calling poll_admit / finish_frame until DRAINED.
+ * If a session hold has reached its target, its consumed input rows and final
+ * state hash must also settle before this peer sends its marker. This keeps
+ * peers available to answer a missing final FRAME_COMMIT request.
+ * Owed repairs at a reached hold retry on a bounded wall-clock cadence: a
+ * frame-based abort backoff cannot expire while the simulation is stopped.
  *
  * Keep calling poll_admit while draining EVEN IF the session is no longer
  * running: a peer that finished first leaves, its BYE stops our session, and
@@ -312,6 +354,32 @@ typedef enum RNetRbQuiesce
 void rnet_rb_driver_request_quiesce(RNetRbDriver *d);
 RNetRbQuiesce rnet_rb_driver_quiesce_state(const RNetRbDriver *d);
 
+/*
+ * Session hold: every peer stops on the same tick (a paused menu).
+ *
+ * set_hold(tick): Live admits no tick at or past `tick` and nothing is
+ * predicted while the hold is set, so the local pad is not sealed for any
+ * tick while held. Episodes, the wire and frame commits keep running. Set it
+ * on every peer with the same tick, far enough ahead (input delay plus the
+ * prediction window) that no peer has already passed it.
+ *
+ * hold_settled(): 1 once the sim stands at the hold tick, no episode is
+ * open and no remote row before it is predicted -- the state there is final
+ * and every peer that also settled holds the same one.
+ *
+ * clear_hold(): resume. Live continues from the hold tick with the rows the
+ * peers had already published, in the same epoch.
+ */
+void rnet_rb_driver_set_hold(RNetRbDriver *d, uint32_t tick);
+void rnet_rb_driver_clear_hold(RNetRbDriver *d);
+int rnet_rb_driver_hold_settled(const RNetRbDriver *d);
+
+/* The host resumed traffic with the same negotiated peers after suspending
+ * admission. Retry the outstanding exchange with a fresh timeout. This
+ * changes no seats, snapshots or agreed input rows. */
+#define RNET_RB_HAS_PEER_RECONNECTED 1
+void rnet_rb_driver_peer_reconnected(RNetRbDriver *d);
+
 /* Diagnostics. */
 uint32_t rnet_rb_driver_sim_tick(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_episode_count(const RNetRbDriver *d);
@@ -324,6 +392,14 @@ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d);
 /* Digest-agreed watermark, and how far the local sim runs past it. */
 uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d);
+/* Return 1 and optionally write the exact post-tick digest when every
+ * occupied remote seat has agreed to that retained revision and no input
+ * correction is pending through that tick. This is stricter than the
+ * confirmation watermark, which can advance across discarded history.
+ * On failure, leave the output untouched. */
+#define RNET_RB_HAS_CONFIRMED_DIGEST 1
+int rnet_rb_driver_confirmed_digest(const RNetRbDriver *d, uint32_t tick,
+                                    uint32_t *digest);
 int rnet_rb_driver_episode_active(const RNetRbDriver *d);
 /* Bounded snapshot for a stalled match report. */
 void rnet_rb_driver_debug_state(const RNetRbDriver *d, char *out, size_t cap);
@@ -331,9 +407,11 @@ void rnet_rb_driver_debug_state(const RNetRbDriver *d, char *out, size_t cap);
 int rnet_rb_driver_in_resim(const RNetRbDriver *d);
 const char *rnet_rb_driver_stall_tag(const RNetRbDriver *d);
 /* Why this match was refused, NULL if it was not: "boot_digest_mismatch" (the
- * peers did not start from the same state), "mod_set_mismatch" (the peers'
+ * peers did not start from the same state), "boot_digest_timeout" (a peer's
+ * starting-state digest was not received in time), "mod_set_mismatch" (the peers'
  * content fingerprints differ), "mod_set_not_agreed" (the host's set could not
- * be confirmed or honoured). Stable codes, suitable for a launcher's
+ * be confirmed or honoured), "confirmed_state_desync" (a two-seat confirmed
+ * chain fork persisted after outstanding corrections and settle). Stable codes, suitable for a launcher's
  * last_error. Latched until the next start. */
 const char *rnet_rb_driver_refusal(const RNetRbDriver *d);
 /* Last digest fork: tick + partition name, and both peers' master digests. */

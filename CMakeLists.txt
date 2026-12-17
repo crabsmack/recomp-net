@@ -35,9 +35,12 @@ set(RNET_CORE_SOURCES
   src/rollback/rnet_hash_confirm.c
   src/rollback/rnet_rb_quorum.c
   src/rollback/rnet_rb_driver.c
+  src/rollback/rnet_local_rollback.c
+  src/rollback/rnet_telemetry.c
   src/sched/rnet_sched.c
   src/lobby/rnet_lan_lobby.c
   src/lobby/rnet_lan_direct.c
+  src/lobby/rnet_lan_room.c
   src/lobby/rnet_lan_beacon.c
   src/lobby/rnet_rtt_probe.c
   # Host relay: the host's reachable port (UPnP / NAT-PMP / STUN), the
@@ -51,7 +54,9 @@ set(RNET_CORE_SOURCES
   src/lobby/rnet_ice_xfer.c
   src/transport/rnet_netsim.c
   src/transport/rnet_transport.c
+  src/transport/rnet_packet_pipe.c
   src/session/rnet_session.c
+  src/session/rnet_session_driver.c
   src/chat/rnet_chat_filter.c
   src/chat/rnet_chat_report.c
   src/auth/rnet_auth.c
@@ -94,6 +99,9 @@ endif()
 
 if(WIN32)
   target_link_libraries(recomp_net PUBLIC ws2_32 iphlpapi bcrypt shell32)
+elseif(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(recomp_net PUBLIC Threads::Threads)
 endif()
 
 if(RNET_ENABLE_ICE)
@@ -285,7 +293,7 @@ if(RNET_BUILD_MODULE)
   else()
     target_compile_options(recomp_net_module PRIVATE -Wall -Wextra -Wpedantic)
   endif()
-  if(RNET_BUILD_TESTS AND UNIX)
+  if(RNET_BUILD_TESTS)
     add_executable(module_test tests/module_test.c)
     target_include_directories(module_test PRIVATE include)
     target_link_libraries(module_test PRIVATE ${CMAKE_DL_LIBS})
@@ -305,9 +313,45 @@ endif()
 
 # ---- Tests ----
 if(RNET_BUILD_TESTS)
+  add_executable(netsim_burst_test tests/netsim_burst_test.c src/transport/rnet_netsim.c)
+  target_include_directories(netsim_burst_test PRIVATE include src)
+  add_test(NAME netsim_burst_test COMMAND netsim_burst_test)
   enable_testing()
 
-  # Every function a public header declares links against recomp_net.
+  add_executable(local_rollback_test tests/local_rollback_test.c)
+  target_link_libraries(local_rollback_test PRIVATE recomp_net)
+  add_test(NAME local_rollback_test COMMAND local_rollback_test)
+  add_executable(telemetry_test tests/telemetry_test.c)
+  target_link_libraries(telemetry_test PRIVATE recomp_net)
+  add_test(NAME telemetry_test COMMAND telemetry_test)
+  add_executable(netsim_features_test tests/netsim_features_test.c src/transport/rnet_netsim.c)
+  target_include_directories(netsim_features_test PRIVATE include src)
+  if(UNIX)
+    target_compile_definitions(netsim_features_test PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+  endif()
+  add_test(NAME netsim_features_test COMMAND netsim_features_test)
+  add_executable(local_session_test tests/local_session_test.c)
+  target_link_libraries(local_session_test PRIVATE recomp_net)
+  target_include_directories(local_session_test PRIVATE src)
+  add_test(NAME local_session_test COMMAND local_session_test)
+  set_tests_properties(local_session_test PROPERTIES ENVIRONMENT
+    "RNET_SIM_LATENCY_MS=40;RNET_SIM_JITTER_MS=12;RNET_SIM_LOSS_PCT=2;RNET_SIM_DUPLICATE_PCT=3")
+  add_executable(local_history_repair_test tests/local_history_repair_test.c)
+  target_link_libraries(local_history_repair_test PRIVATE recomp_net)
+  target_include_directories(local_history_repair_test PRIVATE src)
+  add_test(NAME local_history_repair_test COMMAND local_history_repair_test)
+
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_executable(auth_startup_probe tests/auth_startup_probe.c)
+    target_link_libraries(auth_startup_probe PRIVATE recomp_net)
+    add_test(NAME auth_startup_test COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/auth_startup_test.py"
+      --probe "$<TARGET_FILE:auth_startup_probe>")
+  endif()
+
+  # Every public static-library function links against recomp_net. The
+  # optional module's loader contract is checked by module_test above.
   include(RnetApiLinkTest)
   rnet_add_api_link_test()
 
@@ -325,6 +369,37 @@ if(RNET_BUILD_TESTS)
   target_link_libraries(ring_admit_test PRIVATE recomp_net)
   target_include_directories(ring_admit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME ring_admit_test COMMAND ring_admit_test)
+
+  add_executable(external_transport_test tests/external_transport_test.c)
+  target_link_libraries(external_transport_test PRIVATE recomp_net)
+  target_include_directories(external_transport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME external_transport_test COMMAND external_transport_test)
+  add_executable(rollback_liveness_test tests/rollback_liveness_test.c)
+  target_link_libraries(rollback_liveness_test PRIVATE recomp_net)
+  target_include_directories(rollback_liveness_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME rollback_liveness_test COMMAND rollback_liveness_test)
+
+  add_executable(session_driver_test tests/session_driver_test.c)
+  target_link_libraries(session_driver_test PRIVATE recomp_net)
+  target_include_directories(session_driver_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_executable(packet_pipe_test tests/packet_pipe_test.c)
+  target_link_libraries(packet_pipe_test PRIVATE recomp_net)
+  target_include_directories(packet_pipe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME packet_pipe_test COMMAND packet_pipe_test)
+  add_executable(wire_default_test tests/wire_default_test.c)
+  target_link_libraries(wire_default_test PRIVATE recomp_net)
+  target_include_directories(wire_default_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME wire_default_test COMMAND wire_default_test)
+  add_executable(abi_layout_test tests/abi_layout_test.c)
+  target_link_libraries(abi_layout_test PRIVATE recomp_net)
+  add_test(NAME abi_layout_test COMMAND abi_layout_test)
+  add_executable(driver_defaults_test tests/driver_defaults_test.c)
+  target_link_libraries(driver_defaults_test PRIVATE recomp_net)
+  add_test(NAME driver_defaults_test COMMAND driver_defaults_test)
+  add_executable(startup_identity_test tests/startup_identity_test.c)
+  target_link_libraries(startup_identity_test PRIVATE recomp_net)
+  target_include_directories(startup_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME startup_identity_test COMMAND startup_identity_test)
 
   add_executable(wire_map_test tests/wire_map_test.c)
   target_link_libraries(wire_map_test PRIVATE recomp_net)
@@ -363,6 +438,12 @@ if(RNET_BUILD_TESTS)
     add_test(NAME host_ice_test COMMAND host_ice_test)
     set_tests_properties(host_ice_test PROPERTIES TIMEOUT 180)
 
+    # The room list's direct latency probe, pinger and responder on loopback.
+    add_executable(ice_rtt_test tests/ice_rtt_test.c)
+    target_link_libraries(ice_rtt_test PRIVATE recomp_net)
+    target_include_directories(ice_rtt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ice_rtt_test COMMAND ice_rtt_test)
+
     # The real lobby client (singleton, so this process is the host) driving
     # waiting-room agents through a launch into adopting sessions.
     if(UNIX)
@@ -389,6 +470,17 @@ if(RNET_BUILD_TESTS)
   add_executable(lan_lobby_test tests/lan_lobby_test.c)
   target_link_libraries(lan_lobby_test PRIVATE recomp_net)
   add_test(NAME lan_lobby_test COMMAND lan_lobby_test)
+  add_executable(lan_room_test tests/lan_room_test.c)
+  target_link_libraries(lan_room_test PRIVATE recomp_net)
+  if(MSVC)
+    target_compile_options(lan_room_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(lan_room_test PRIVATE -UNDEBUG)
+  endif()
+  if(UNIX)
+    target_compile_definitions(lan_room_test PRIVATE _POSIX_C_SOURCE=200809L)
+  endif()
+  add_test(NAME lan_room_test COMMAND lan_room_test)
 
   add_executable(lan_beacon_test tests/lan_beacon_test.c)
   target_link_libraries(lan_beacon_test PRIVATE recomp_net)
@@ -410,6 +502,12 @@ if(RNET_BUILD_TESTS)
   add_test(NAME stun_test COMMAND stun_test)
 
   add_executable(session_state_test tests/session_state_test.c)
+  add_executable(startup_profiles_test tests/startup_profiles_test.c)
+  target_link_libraries(startup_profiles_test PRIVATE recomp_net)
+  add_test(NAME startup_profiles_test COMMAND startup_profiles_test)
+  add_test(NAME startup_profiles_loss_test COMMAND startup_profiles_test)
+  set_tests_properties(startup_profiles_loss_test PROPERTIES
+    ENVIRONMENT "RNET_SIM_LOSS_PCT=30;RNET_SIM_LATENCY_MS=2;RNET_SIM_JITTER_MS=1;RNET_SIM_SEED=42")
   # The multi-seat cases drive a lossy relay built on the internal transport.
   target_include_directories(session_state_test PRIVATE src)
   target_link_libraries(session_state_test PRIVATE recomp_net)
@@ -424,6 +522,13 @@ if(RNET_BUILD_TESTS)
     target_compile_definitions(session_state_multipeer_test PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
   endif()
   add_test(NAME session_state_multipeer_test COMMAND session_state_multipeer_test)
+
+  add_executable(rb_ctrl_multipeer_test tests/rb_ctrl_multipeer_test.c)
+  target_link_libraries(rb_ctrl_multipeer_test PRIVATE recomp_net)
+  if(UNIX)
+    target_compile_definitions(rb_ctrl_multipeer_test PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+  endif()
+  add_test(NAME rb_ctrl_multipeer_test COMMAND rb_ctrl_multipeer_test)
 
   add_executable(state_replay_test tests/state_replay_test.c)
   target_include_directories(state_replay_test PRIVATE src)
@@ -442,6 +547,27 @@ if(RNET_BUILD_TESTS)
   add_executable(rb_driver_test tests/rb_driver_test.c)
   target_link_libraries(rb_driver_test PRIVATE recomp_net)
   add_test(NAME rb_driver_test COMMAND rb_driver_test)
+  add_executable(rb_hold_retry_test tests/rb_hold_retry_test.c)
+  target_include_directories(rb_hold_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(rb_hold_retry_test PRIVATE recomp_net)
+  add_test(NAME rb_hold_retry_test COMMAND rb_hold_retry_test)
+  add_executable(rb_prefix_retry_test tests/rb_prefix_retry_test.c)
+  target_link_libraries(rb_prefix_retry_test PRIVATE recomp_net)
+  target_include_directories(rb_prefix_retry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME rb_prefix_retry_test COMMAND rb_prefix_retry_test)
+
+  # Deterministic datagram loss with a real driver in each process. Unlike
+  # the fork-based matrix above, this also executes on Windows.
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_executable(rb_boot_peer tests/rb_boot_peer.c)
+    target_include_directories(rb_boot_peer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(rb_boot_peer PRIVATE recomp_net)
+    add_test(NAME rb_boot_digest_test COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/rb_boot_digest_test.py --peer $<TARGET_FILE:rb_boot_peer>)
+  else()
+    message(STATUS "Boot datagram regression requires a Python3 interpreter")
+  endif()
 
   add_executable(rollback_episode_test tests/rollback_episode_test.c)
   target_link_libraries(rollback_episode_test PRIVATE recomp_net)
@@ -487,7 +613,8 @@ if(RNET_BUILD_TESTS)
       src/platform/rnet_stun.c
       src/nat/rnet_host_relay.c
       src/nat/rnet_host_ice.c
-      src/nat/rnet_sig_hold.c)
+      src/nat/rnet_sig_hold.c
+      src/lobby/rnet_ice_rtt.c)
     target_include_directories(lobby_client_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(lobby_client_test PRIVATE
@@ -506,7 +633,8 @@ if(RNET_BUILD_TESTS)
       src/platform/rnet_stun.c
       src/nat/rnet_host_relay.c
       src/nat/rnet_host_ice.c
-      src/nat/rnet_sig_hold.c)
+      src/nat/rnet_sig_hold.c
+      src/lobby/rnet_ice_rtt.c)
     target_include_directories(lobby_ws_backlog_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(lobby_ws_backlog_test PRIVATE

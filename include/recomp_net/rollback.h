@@ -116,6 +116,12 @@ typedef struct RNetRbFrame
     uint8_t ry;
 } RNetRbFrame;
 
+/* Full legacy pad replacement: fields outside the optional left-stick
+ * deadband contract (right axes/device mode) always require correction. */
+struct RNetRbSession;
+RNetInputContractDecision rnet_rb_decide_row_replace(struct RNetRbSession *,
+    const RNetRbFrame *published, const RNetRbFrame *wire, uint8_t completed_sim);
+
 typedef struct RNetRbEvent
 {
     RNetRbEventType type;
@@ -212,6 +218,11 @@ typedef struct RNetRbConfig
      * (RNetSession: a zero sample). Appended last so a zero-initialised
      * config keeps the old behaviour. */
     uint32_t occupied_mask;
+    /* Packed digital hosts may use the two byte axes as additional input
+     * bits. Every changed bit then requires correction, without analog
+     * deadbands. Settle this contract before the session; zero retains the
+     * ordinary analog replacement policy and its host gates. */
+    uint8_t strict_inputs;
 } RNetRbConfig;
 
 /* Lifecycle. */

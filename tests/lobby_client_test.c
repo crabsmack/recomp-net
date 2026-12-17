@@ -493,6 +493,15 @@ static void case_mod_set_round_trips(void)
     /* Option values are part of the identity, not decoration. */
     ck(strstr(back.mod_set, "language=en") != NULL,
        "resolved option values survive");
+    while (strlen(caps.mod_set) + sizeof(";test.extra@1/feature value=enabled") < 1000)
+        strcat(caps.mod_set, ";test.extra@1/feature value=enabled");
+    ck(strlen(caps.mod_set) > 512, "regression configuration exceeds old lobby limit");
+    ck(append_match_caps_json(json, sizeof(json), &caps) > 0, "long caps encode");
+    ck(json_extract_object(json, "match_caps", obj, sizeof(obj)) != 0,
+       "long caps object extracts");
+    memset(&back, 0, sizeof(back));
+    parse_match_caps_object(obj, &back);
+    ck(!strcmp(back.mod_set, caps.mod_set), "long mod configuration survives verbatim");
 }
 
 
@@ -1084,6 +1093,114 @@ static void case_launch_transport_survives_a_lobby_update(void)
         "{\"slot\":1,\"player_id\":\"g\",\"display_name\":\"Guest\"}]}");
     ck(g_lc.join.force_input_relay == 0,
        "a p2p launch does not inherit the previous match's relay");
+}
+
+/* Two instances on one machine (or two players behind one NAT) can advertise
+ * the same public ip:port: the host relay takes its port first-free from 7777,
+ * the guest first-free from 7778, and a busy 7777 puts both on :7778. An ICE
+ * launch with those endpoints is still ICE -- the server named the transport
+ * and allocated no relay. Read as a relay, both peers dialled the host's own
+ * public address with nothing listening and timed out (2026-10-09). */
+/* The room list's latency before joining: our ping/pong round trip to the
+ * lobby server plus the host's, which the server publishes per row. */
+static void case_list_latency_estimate(void)
+{
+    printf("  room list latency = ours + the host's, through the server\n");
+    memset(&g_lc, 0, sizeof(g_lc));
+    g_lc.connected = 1;
+    g_srv_rtt_ms = -1; g_srv_rtt_reported = -1; g_srv_ping_sent_ms = 0;
+    handle_server_json(
+        "{\"op\":\"lobby_list\",\"lobbies\":["
+        "{\"lobby_id\":\"A\",\"name\":\"Near\",\"game_name\":\"G\",\"player_count\":1,"
+        "\"max_slots\":2,\"host_rtt_ms\":12},"
+        "{\"lobby_id\":\"B\",\"name\":\"Old server\",\"game_name\":\"G\",\"player_count\":1,"
+        "\"max_slots\":2}]}");
+    ck(g_lc.list_count == 2, "both rooms listed");
+    ck(rnet_lobby_list_latency_estimate_ms(0) == -1, "unknown until we have measured ourselves");
+    g_srv_ping_sent_ms = lobby_mono_ms() - 40;
+    handle_server_json("{\"op\":\"pong\"}");
+    ck(g_srv_rtt_ms >= 40 && g_srv_rtt_ms < 100, "a pong times our round trip to the server");
+    ck(g_srv_rtt_reported == g_srv_rtt_ms, "and reports it, so the server can publish ours");
+    ck(rnet_lobby_list_latency_estimate_ms(0) == g_srv_rtt_ms + 12, "estimate = ours + the host's");
+    ck(rnet_lobby_list_latency_estimate_ms(1) == -1, "a row without host_rtt_ms stays unknown");
+    ck(rnet_lobby_list_latency_estimate_ms(2) == -1, "out of range is unknown");
+}
+
+static void case_list_direct_latency(void)
+{
+    static const char *list_json =
+        "{\"op\":\"lobby_list\",\"lobbies\":["
+        "{\"lobby_id\":\"A\",\"name\":\"Open\",\"game_name\":\"G\",\"player_count\":1,"
+        "\"max_slots\":2,\"host_rtt_ms\":12},"
+        "{\"lobby_id\":\"P\",\"name\":\"Locked\",\"game_name\":\"G\",\"player_count\":1,"
+        "\"max_slots\":2,\"has_password\":true,\"host_rtt_ms\":30}]}";
+    int direct = -1;
+    printf("  room list latency: the direct probe's figure, else the estimate\n");
+    memset(&g_lc, 0, sizeof(g_lc));
+    list_probe_reset();
+    g_lc.connected = 1;
+    g_srv_rtt_ms = 20;
+    handle_server_json(list_json);
+    ck(rnet_lobby_list_latency_ms(0, &direct) == 32 && direct == 0,
+       "before a probe lands, the estimate stands in (marked as one)");
+    /* What list_probe_finish leaves behind for room A. */
+    g_lp[0].used = 1;
+    g_lp[0].state = LP_DONE;
+    g_lp[0].rtt_ms = 3;
+    snprintf(g_lp[0].lobby_id, sizeof(g_lp[0].lobby_id), "%s", "A");
+    ck(rnet_lobby_list_latency_ms(0, &direct) == 3 && direct == 1, "a measured room reads direct");
+    ck(rnet_lobby_list_latency_ms(1, &direct) == 50 && direct == 0,
+       "a password room is never probed and keeps the estimate");
+    ck(rnet_lobby_list_latency_ms(1, NULL) == 50, "is_direct may be NULL");
+    handle_server_json(list_json);
+    ck(rnet_lobby_list_latency_ms(0, NULL) == 3,
+       "the server's own list push keeps the measurement (no re-probe)");
+    g_list_probe_armed = 1;
+    handle_server_json("{\"op\":\"lobby_list\",\"lobbies\":[]}");
+    ck(!g_list_probe_armed, "an answered request disarms: the next push probes nothing");
+    ck(!g_lp[0].used, "a room that left the list forgets its figure");
+    snprintf(g_lc.join.last_error, sizeof(g_lc.join.last_error), "%s", "");
+    g_lp[1].used = 1;
+    g_lp[1].state = LP_QUEUED;
+    handle_server_json("{\"op\":\"error\",\"code\":\"unknown_op\","
+                       "\"detail\":\"probe_signal\",\"ok\":false}");
+    ck(g_lc.join.last_error[0] == '\0', "an older server's unknown_op is not a join error");
+    ck(g_list_probe_unsupported && g_lp[1].state == LP_DONE,
+       "and stops probing on that connection");
+    list_probe_reset();
+    g_srv_rtt_ms = -1;
+}
+
+static void case_ice_launch_with_equal_endpoints_stays_ice(void)
+{
+    printf("  an ICE launch with equal endpoints stays ICE\n");
+    memset(&g_lc, 0, sizeof(g_lc));
+    snprintf(g_lc.player_id, sizeof(g_lc.player_id), "%s", "g");
+    snprintf(g_lc.my_bind, sizeof(g_lc.my_bind), "%s", "0.0.0.0:7779");
+    g_lc.connected = 1;
+    handle_server_json(
+        "{\"op\":\"launch\",\"ok\":true,\"lobby_id\":\"L\",\"session_id\":65,"
+        "\"host_endpoint\":\"216.154.76.149:7778\","
+        "\"guest_endpoint\":\"216.154.76.149:7778\","
+        "\"transport\":\"ice\",\"player_count\":2,\"max_slots\":2,"
+        "\"match_caps\":{\"v\":1,\"input_delay\":9,\"force_input_relay\":false},"
+        "\"slots\":[{\"slot\":0,\"player_id\":\"h\",\"display_name\":\"Host\"},"
+        "{\"slot\":1,\"player_id\":\"g\",\"display_name\":\"Guest\"}]}");
+    ck(g_lc.join.force_input_relay == 0, "the launch is not taken for a server relay");
+    ck(strcmp(g_lc.join.bind_hostport, "0.0.0.0:0") != 0,
+       "so the guest keeps its own bind instead of an ephemeral relay one");
+
+    /* The same endpoints from a server that names no transport keep the old
+     * reading: that server did rewrite both endpoints to its relay. */
+    handle_server_json(
+        "{\"op\":\"launch\",\"ok\":true,\"lobby_id\":\"L\",\"session_id\":66,"
+        "\"host_endpoint\":\"relay.example:8777\","
+        "\"guest_endpoint\":\"relay.example:8777\","
+        "\"player_count\":2,\"max_slots\":2,"
+        "\"slots\":[{\"slot\":0,\"player_id\":\"h\",\"display_name\":\"Host\"},"
+        "{\"slot\":1,\"player_id\":\"g\",\"display_name\":\"Guest\"}]}");
+    ck(g_lc.join.force_input_relay == 1,
+       "a transport-less launch with equal endpoints is still a relay");
 }
 
 
@@ -1679,6 +1796,9 @@ int main(void)
     case_gallery_seat_addressing();
     case_the_gallery_does_not_negotiate();
     case_launch_transport_survives_a_lobby_update();
+    case_ice_launch_with_equal_endpoints_stays_ice();
+    case_list_latency_estimate();
+    case_list_direct_latency();
     case_gallery_does_not_rearm_ready();
     case_chat_ring_keeps_room_order();
     case_chat_ring_wraps_oldest_first();

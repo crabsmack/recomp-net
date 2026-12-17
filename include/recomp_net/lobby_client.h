@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "recomp_net/types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -298,7 +299,7 @@ typedef struct RNetLobbyMatchCaps {
      *
      * Carried so a guest can match the host BEFORE launching rather than
      * discovering the difference from a refused match. */
-    char mod_set[512];
+    char mod_set[RNET_MOD_SET_MAX];
     /* Which packages this match's AUTHORITY grants the presentation-only
      * exemption to: ';'-separated `id@version` or `id@version#sha256`.
      *
@@ -418,6 +419,9 @@ typedef struct RNetLobbyJoinInfo {
      * it and on every launch where the host holds a player seat. */
     int      host_spectates;
     char     last_error[64]; /* need_password | bad_password | … */
+    /* Two-player transport "ice" in a relay_via "ice" room: adopt its waiting-room pair
+     * with the same take_hub / take_guest_agent handover, never UDP endpoints. */
+    int      transport_ice_pair;
 } RNetLobbyJoinInfo;
 
 /* RNET_LOBBY_URL (or <legacy_env_prefix>LOBBY_URL), else
@@ -436,6 +440,10 @@ const char *rnet_lobby_player_id(void);
 
 /* Non-blocking pump — call every frame from the launcher. */
 void rnet_lobby_pump(void);
+/* The engine owns the handed-over match agents while active. Keep pumping
+ * lobby keepalive/chat, but do not create replacement waiting-room links.
+ * Clear on match shutdown before preparing the next room. */
+void rnet_lobby_set_match_active(int active);
 /* 1 once the server's `welcome` has assigned a player id: the WebSocket
  * upgrade is done and ops will be answered. */
 int  rnet_lobby_ready(void);
@@ -472,6 +480,23 @@ int rnet_lobby_version_filter_strict(void);
 void rnet_lobby_request_list(void);
 int  rnet_lobby_list_count(void);
 int  rnet_lobby_list_get(int index, RNetLobbyRow *out);
+
+/* Room-list latency in ms, before joining. Each rnet_lobby_request_list
+ * (first open, Refresh) probes every listed room without a password once:
+ * a short direct ICE link to its host, a few pings, closed. That figure is
+ * returned with *is_direct = 1 (is_direct may be NULL). Until it lands, or
+ * for a room it could not reach, the estimate below stands in (*is_direct
+ * = 0). -1 when neither is known. */
+int  rnet_lobby_list_latency_ms(int index, int *is_direct);
+/* Through-the-server estimate: our round trip to the lobby server plus the
+ * room host's (the server's per-row host_rtt_ms). Overstates a direct link.
+ * -1 when either half is unknown (or an older server). */
+int  rnet_lobby_list_latency_estimate_ms(int index);
+/* Our round trip to the lobby server, timed once per connection and once per
+ * list request; -1 until measured or when offline. */
+int  rnet_lobby_server_rtt_ms(void);
+#define RNET_LOBBY_HAS_LIST_LATENCY 1
+#define RNET_LOBBY_HAS_LIST_DIRECT_LATENCY 1
 /* Players connected to the hub, refreshed with every lobby_list. */
 int  rnet_lobby_online_count(void);
 int  rnet_lobby_online_get(int index, RNetLobbyOnlinePlayer *out);
@@ -611,6 +636,12 @@ int  rnet_lobby_relay_host_pref(void);
  */
 void rnet_lobby_set_relay_via_ice(int on);
 int  rnet_lobby_relay_via_ice(void);
+/* Waiting-room TURN, default OFF (STUN only, as before). ON passes the lobby's
+ * TURN credentials to the waiting-room agents (rnet_host_ice_set_turn): a
+ * guest not connected within 5 s retries through TURN. For owners that keep
+ * the waiting-room path for the match (launcher-owned transport). */
+void rnet_lobby_set_host_ice_turn(int on);
+int  rnet_lobby_host_ice_turn(void);
 /* Live state of the waiting-room agents (RNetHostIceStatus, host_ice.h).
  * Returns 1 when the room runs them, 0 when idle. */
 struct RNetHostIceStatus;

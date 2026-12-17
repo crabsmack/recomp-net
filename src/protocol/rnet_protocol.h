@@ -52,7 +52,7 @@ extern "C" {
 #define RNET_PKT_MODSET 26      /* host->peer: canonical effective mod set */
 #define RNET_PKT_MODSET_ACK 27  /* peer->host: can/cannot honour it, and why */
 
-#define RNET_MODSET_TEXT_MAX 1024u
+#define RNET_MODSET_TEXT_MAX RNET_MOD_SET_MAX
 #define RNET_MODSET_REASON_MAX 96u
 
 /* MODSET_ACK status */
@@ -101,8 +101,13 @@ typedef struct RNetRbWireFrame
 #define RNET_RB_SEAL_ROWS_WIRE_FRAME_BYTES 9u
 /* Wire version, sent in HELLO's former reserved byte (0 from a peer that
  * predates it). Peers of different versions refuse to link: version 2 widened
- * the seal-row frame, which an older peer would misparse. */
-#define RNET_WIRE_VERSION 2u
+ * the seal-row frame. Version 3 adds a required safe-load meaning to prefix
+ * NACKs; older drivers cannot recover those refusals correctly. */
+#define RNET_WIRE_VERSION 3u
+/* Sessions that opted in to local inputs (rnet_session_enable_local_inputs)
+ * advertise this instead, so they never link with a default-mode peer. The
+ * default protocol and its version are unchanged. */
+#define RNET_WIRE_VERSION_LOCAL 4u
 /* RNET_RB_SEAL_ROWS_CHUNK_MAX is public (recomp_net/rollback.h): a host that
  * chunks its own seal rows has to know the bound the send path enforces. */
 
@@ -111,6 +116,10 @@ rnet_u32 rnet_proto_checksum(const rnet_u8 *data, size_t len);
 /* Encode helpers return byte count or -1. */
 int rnet_proto_encode_hello(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
                             rnet_u8 slot_count, rnet_u8 delay);
+/* Same, advertising an explicit wire version (RNET_WIRE_VERSION_LOCAL). */
+int rnet_proto_encode_hello_version(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                    rnet_u8 local_slot, rnet_u8 slot_count, rnet_u8 delay,
+                                    rnet_u8 wire_version);
 int rnet_proto_encode_ready(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot);
 int rnet_proto_encode_start(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u32 start_tick);
 /* input_epoch: bumps on hard_resync so in-flight tips from a prior post-load
@@ -216,7 +225,7 @@ typedef struct RNetDecodedPacket
     rnet_u32 effective_tick;
     rnet_u32 confirm_sim_tick;
     rnet_u32 confirm_hash;
-    rnet_u16 input_epoch; /* Input and rollback generation (hard_resync). */
+    rnet_u16 input_epoch; /* Input, rollback and local state-probe generation. */
     int frame_count;
     RNetWireFrame frames[RNET_MAX_BUNDLE];
     /* STATE_* */
@@ -269,6 +278,7 @@ typedef struct RNetDecodedPacket
 
 /* Add a generation trailer to rollback control packets. */
 int rnet_proto_is_rb_control(rnet_u16 type);
+int rnet_proto_is_state_probe_control(rnet_u16 type);
 int rnet_proto_tag_rb_epoch(rnet_u8 *buf, size_t size, size_t cap, rnet_u16 epoch);
 
 /* Returns 0 on success. */

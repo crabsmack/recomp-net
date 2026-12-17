@@ -91,6 +91,8 @@ typedef struct Toy {
 typedef struct Child {
     int slot;
     int mode;
+    int packed_inputs;
+    unsigned snap_capacity;
     Toy state;
     struct { uint32_t tick; int valid; Toy s; } snaps[TOY_SNAPS];
     RNetRbFrame pub[RNET_RB_MAX_SLOTS];
@@ -104,6 +106,8 @@ typedef struct Child {
     uint32_t replay_admits;
     uint32_t n_refusal_lines;   /* "RB match refused" */
     uint32_t n_deferred, n_at_tip, n_chain_stall;
+    uint32_t n_missing_snap_refused;
+    int force_chain_fork;
     /* Epochs, for the per-pair ledger: opened here, followed, refused. */
 #define MAX_EPOCHS 512
     uint32_t ep_init[MAX_EPOCHS], ep_follow[MAX_EPOCHS], ep_refused[MAX_EPOCHS];
@@ -140,8 +144,13 @@ static void toy_step(void)
     int i;
     uint32_t tick = g_c.state.tick;
     uint32_t acc = fold(g_c.state.acc, tick);
-    for (i = 0; i < g_c.pub_slots; ++i)
+    for (i = 0; i < g_c.pub_slots; ++i) {
         acc = fold(acc, (uint32_t)g_c.pub[i].buttons | ((uint32_t)i << 16));
+        if (g_c.packed_inputs)
+            acc = fold(acc, (uint8_t)g_c.pub[i].stick_x |
+                            ((uint32_t)(uint8_t)g_c.pub[i].stick_y << 8));
+    }
+    if (g_c.force_chain_fork && tick == 60u) acc ^= 0xa5a5a5a5u;
     g_c.state.acc = acc;
     g_c.state.tick = tick + 1u;
     if (tick < TOY_TICKS)
@@ -150,7 +159,7 @@ static void toy_step(void)
 
 static int h_snap_save(void *ctx, uint32_t tick)
 {
-    unsigned i = tick % TOY_SNAPS;
+    unsigned i = tick % (g_c.snap_capacity ? g_c.snap_capacity : TOY_SNAPS);
     (void)ctx;
     g_c.snaps[i].tick = tick;
     g_c.snaps[i].valid = 1;
@@ -160,7 +169,7 @@ static int h_snap_save(void *ctx, uint32_t tick)
 
 static int h_snap_load(void *ctx, uint32_t tick)
 {
-    unsigned i = tick % TOY_SNAPS;
+    unsigned i = tick % (g_c.snap_capacity ? g_c.snap_capacity : TOY_SNAPS);
     (void)ctx;
     if (!g_c.snaps[i].valid || g_c.snaps[i].tick != tick)
         return 0;
@@ -170,7 +179,7 @@ static int h_snap_load(void *ctx, uint32_t tick)
 
 static int h_snap_has(void *ctx, uint32_t tick)
 {
-    unsigned i = tick % TOY_SNAPS;
+    unsigned i = tick % (g_c.snap_capacity ? g_c.snap_capacity : TOY_SNAPS);
     (void)ctx;
     return g_c.snaps[i].valid && g_c.snaps[i].tick == tick;
 }
@@ -244,6 +253,10 @@ static void h_decode(void *ctx, int slot, const RNetInputSample *in, RNetRbFrame
     (void)ctx;
     (void)slot;
     out->buttons = (uint16_t)((in->bytes[0] | ((uint16_t)in->bytes[1] << 8)) & 0x0FFFu);
+    if (g_c.packed_inputs && in->size >= 4) {
+        memcpy(&out->stick_x, in->bytes + 2, 1);
+        memcpy(&out->stick_y, in->bytes + 3, 1);
+    }
 }
 
 static void h_sanitize(void *ctx, int slot, RNetRbFrame *f)
@@ -260,6 +273,7 @@ static void h_neutral(void *ctx, int slot, RNetRbFrame *out)
     (void)ctx;
     (void)slot;
     out->buttons = 0;
+    out->stick_x = out->stick_y = 0;
 }
 
 static void h_lobby(void *ctx)
@@ -295,6 +309,8 @@ static void h_log(void *ctx, const char *line)
     }
     if (strstr(line, "RB follow refused")) {
         g_c.n_refused++;
+        if (strstr(line, "no snapshot at load tick"))
+            g_c.n_missing_snap_refused++;
         if (g_c.n_ep_refused_ids < MAX_EPOCHS)
             g_c.ep_refused[g_c.n_ep_refused_ids++] = line_epoch(line);
     }
@@ -319,11 +335,19 @@ static void h_log(void *ctx, const char *line)
 static void sample_local(rnet_u32 tick, RNetInputSample *out, void *opaque)
 {
     uint16_t b = toy_pad(g_c.slot, tick);
+    if (g_c.packed_inputs) b = (uint16_t)(0x100u + g_c.slot);
     (void)opaque;
     memset(out, 0, sizeof(*out));
     out->size = 2;
     out->bytes[0] = (rnet_u8)(b & 0xffu);
     out->bytes[1] = (rnet_u8)(b >> 8);
+    if (g_c.packed_inputs) {
+        /* Only low extra-byte bits change. Analog micro-drift promotion would
+         * drop real button changes from another local player in a bundle. */
+        out->size = 4;
+        out->bytes[2] = (uint8_t)(64u | ((tick / 3u + (unsigned)g_c.slot) & 1u));
+        out->bytes[3] = (uint8_t)(64u | ((tick / 5u + (unsigned)g_c.slot) & 1u));
+    }
     out->valid = 1;
 }
 
@@ -425,6 +449,7 @@ typedef struct Report {
              n_extend, n_unapplied, n_lobby, n_forced, replay_admits;
     uint32_t n_quiesced, n_quiesce_timeout, n_drain_unopened, n_tiphold_end;
     uint32_t n_deferred, n_at_tip, n_chain_stall;
+    uint32_t n_missing_snap_refused;
     int quiesce_state;
     uint64_t resim_ticks;
     uint32_t episodes_driver;
@@ -439,6 +464,10 @@ typedef struct Report {
     uint32_t ep_init[MAX_EPOCHS], ep_follow[MAX_EPOCHS], ep_refused[MAX_EPOCHS];
     uint32_t n_ep_init_ids, n_ep_follow_ids, n_ep_refused_ids;
     uint32_t timeline[TOY_TICKS];
+    /* Hold scenarios: where the sim stood once settled, the engine's digest
+     * there, the furthest it got while held, and whether it ever settled. */
+    uint32_t hold_sim, hold_digest, hold_max_sim, hold_confirmed;
+    int hold_settled, hold_released;
 } Report;
 
 #define MAX_SEATS 4
@@ -471,8 +500,9 @@ typedef struct Scenario {
     unsigned lag_ms;
     /* Every seat publishes / confirms a mod set: the handshake runs. */
     int modset;
-    /* 1: the follower-behind case must have been exercised (a deferral or a
-     * follow at our tip), and nothing refused. */
+    /* 1: exercise deferral/live-tip and refuse nothing. 2: in a multi-seat
+     * room, prefix and superseded-epoch NACKs are valid; still forbid a
+     * missing-load-snapshot refusal, which should defer or take the live tip. */
     int expect_no_refusal;
     /* RBE_RB_TIMESYNC=0 on every seat: the pacing controller would otherwise
      * pull the lagging seat level again (it slows the peer that mispredicts,
@@ -493,6 +523,20 @@ typedef struct Scenario {
      * Each must open, follow and refuse nothing, keep up, drain, and agree
      * with seat 0's timeline -- a spectator never predicts. */
     int observers;
+    /* Session hold: every seat sets rnet_rb_driver_set_hold(hold_at) 30 ticks
+     * before it, must stop exactly there, settle, agree on the state, stay
+     * held for a second without the match dropping, then resume. 0 = none. */
+    uint32_t hold_at;
+    /* Zero retains the existing eight-tick frontend delay. */
+    int initial_delay;
+    int inject_both;
+    /* A small real-host ring and a longer run expose a late row before an
+     * already-open correction's load. Zero keeps the short fixture defaults. */
+    unsigned snap_capacity;
+    /* Grade the settled frontier at the final hold in the prefix-loss case. */
+    int settle_final;
+    int packed_inputs;
+    int force_chain_fork;
 } Scenario;
 
 static int write_all(int fd, const void *buf, size_t n)
@@ -553,15 +597,18 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     RNetRbDriver *d = NULL;
     RNetRbDriverConfig cfg;
     RNetRbHost host;
-    int local = slot, slots = seats_of(sc), delay = 8;   /* the SNES harness's D */
+    int local = slot, slots = seats_of(sc), delay = sc->initial_delay ? sc->initial_delay : 8;
     char bind[64], peer[64], logname[128], seed[16];
     uint32_t start_ms, next_tick_ms;
     Report *r = (Report *)calloc(1, sizeof(Report));
     int started;
 
     memset(&g_c, 0, sizeof(g_c));
+    g_c.packed_inputs = sc->packed_inputs;
     g_c.slot = slot;
+    g_c.snap_capacity = sc->snap_capacity;
     g_c.mode = slot == 0 ? sc->mode_a : sc->mode_b;
+    g_c.force_chain_fork = slot == 0 && sc->force_chain_fork;
     if (slot >= slots)
         snprintf(logname, sizeof(logname), "rb_driver_test_%s_observer.log", sc->name);
     else if (slots == 2)
@@ -578,7 +625,7 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     setenv("RNET_SIM_SEED", seed, 1);
     /* Pinned per peer, not inherited: a knob exported for one side must never
      * reach the other (the SNES harness learned that twice). */
-    if (slot == 0 && sc->force_mispredict > 0) {
+    if ((slot == 0 || sc->inject_both) && sc->force_mispredict > 0) {
         char v[16];
         snprintf(v, sizeof(v), "%d", sc->force_mispredict);
         setenv("RNET_RB_FORCE_MISPREDICT", v, 1);
@@ -621,7 +668,7 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
         goto report;
 
     start_ms = mono_ms();
-    while (!rnet_session_is_running(s) && (uint32_t)(mono_ms() - start_ms) < 5000u) {
+    while (!rnet_session_is_running(s)) {
         rnet_session_pump(s);
         sleep_ms(1);
     }
@@ -636,11 +683,12 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     cfg.slot_count = &slots;
     cfg.input_delay = &delay;
     cfg.occupied_mask = sc->occupied_mask;
+    cfg.strict_inputs = (uint8_t)sc->packed_inputs;
     cfg.replay_mode = g_c.mode ? RNET_RB_REPLAY_INCREMENTAL : RNET_RB_REPLAY_INLINE;
     cfg.part_names[0] = "acc_lo";
     cfg.part_names[1] = "acc_hi";
     cfg.part_names[2] = "tick";
-    cfg.snap_depth = TOY_SNAPS;
+    cfg.snap_depth = g_c.snap_capacity ? g_c.snap_capacity : TOY_SNAPS;
     cfg.log_prefix = "rb_test";
     fill_host(&host);
     /* Identity only where a scenario is about it: the ordinary scenarios stay
@@ -650,6 +698,10 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
         rnet_rb_driver_set_identity(d, 0x0b0b0b0bu, 0x0c0c0c0cu);
     if (sc->modset)
         rnet_rb_driver_set_modset(d, "mods none\n", modset_ok, NULL);
+    /* The confirmed-fork refusal is opt-in; default drivers keep the
+     * advisory log (and a stuck watermark) exactly as before. */
+    if (sc->force_chain_fork)
+        rnet_rb_driver_set_options(d, RNET_RB_DRIVER_STRICT_CORRECTIONS);
     if (!rnet_rb_driver_start(d, &cfg, &host))
         goto report;
 
@@ -672,11 +724,11 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
     start_ms = mono_ms();
     next_tick_ms = start_ms;
     {
-        int ready_sent = 0, asked = 0;
+        int ready_sent = 0, asked = 0, final_hold_set = 0;
         uint32_t lagged = 0;
         uint32_t refused_ms = 0;
         fcntl(stop_fd, F_SETFL, O_NONBLOCK);
-        while ((uint32_t)(mono_ms() - start_ms) < 40000u) {
+        for (;;) {
             RNetRbAdmit a;
             RNetRbQuiesce q;
             rnet_session_pump(s);
@@ -706,7 +758,39 @@ static void run_child(const Scenario *sc, int slot, unsigned port_base,
                 }
                 next_tick_ms = mono_ms();
             }
-            if (!ready_sent && rnet_rb_driver_sim_tick(d) >= sc->ticks) {
+            if (sc->hold_at && !r->hold_released) {
+                uint32_t sim = rnet_rb_driver_sim_tick(d);
+                static uint32_t settled_ms;
+                static int hold_set;
+                if (!hold_set && sim + 30u >= sc->hold_at) {
+                    rnet_rb_driver_set_hold(d, sc->hold_at);
+                    hold_set = 1;
+                }
+                if (hold_set && sim > r->hold_max_sim)
+                    r->hold_max_sim = sim;
+                if (hold_set && !r->hold_settled && rnet_rb_driver_hold_settled(d)) {
+                    r->hold_settled = 1;
+                    r->hold_sim = sim;
+                    r->hold_digest = toy_digest(&g_c.state);
+                    settled_ms = mono_ms();
+                }
+                if (hold_set && sim == sc->hold_at) {
+                    uint32_t confirmed = rnet_rb_driver_confirmed_through(d);
+                    if (confirmed > r->hold_confirmed)
+                        r->hold_confirmed = confirmed;
+                }
+                if (r->hold_settled && (uint32_t)(mono_ms() - settled_ms) >= 1000u) {
+                    rnet_rb_driver_clear_hold(d);
+                    r->hold_released = 1;
+                }
+            }
+            if (sc->settle_final && !final_hold_set &&
+                rnet_rb_driver_sim_tick(d) + 30u >= sc->ticks) {
+                rnet_rb_driver_set_hold(d, sc->ticks);
+                final_hold_set = 1;
+            }
+            if (!ready_sent && rnet_rb_driver_sim_tick(d) >= sc->ticks &&
+                (!sc->settle_final || rnet_rb_driver_hold_settled(d))) {
                 (void)write_all(ready_fd, "R", 1);
                 ready_sent = 1;
             }
@@ -778,6 +862,7 @@ report:
     r->n_deferred = g_c.n_deferred;
     r->n_at_tip = g_c.n_at_tip;
     r->n_chain_stall = g_c.n_chain_stall;
+    r->n_missing_snap_refused = g_c.n_missing_snap_refused;
     memcpy(r->ep_init, g_c.ep_init, sizeof(r->ep_init));
     memcpy(r->ep_follow, g_c.ep_follow, sizeof(r->ep_follow));
     memcpy(r->ep_refused, g_c.ep_refused, sizeof(r->ep_refused));
@@ -821,6 +906,7 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
     uint32_t upto, t, first_bad = 0;
     uint32_t sum_init = 0, sum_follow = 0, sum_refused = 0, sum_fork = 0, sum_lobby = 0;
     uint32_t sum_timeout = 0, sum_deferred = 0, sum_at_tip = 0, sum_stall = 0;
+    uint32_t sum_missing_snap_refused = 0;
     int64_t ledger;
     char msg[320];
     int k, j;
@@ -920,6 +1006,7 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
         sum_deferred += r->n_deferred;
         sum_at_tip += r->n_at_tip;
         sum_stall += r->n_chain_stall;
+        sum_missing_snap_refused += r->n_missing_snap_refused;
         snprintf(msg, sizeof(msg), "%s: seat %d reported", sc->name, seat_of[k]);
         expect_true(got[k], msg);
         snprintf(msg, sizeof(msg), "%s: seat %d reached RUNNING", sc->name, seat_of[k]);
@@ -958,10 +1045,32 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
                          who, r->sim_at_refusal);
                 expect_true(r->sim_at_refusal <= 1u, msg);
             }
+            if (sc->force_mod_mismatch) {
+                snprintf(msg, sizeof(msg), "%s: %s refused before tick 0 (sim %u)",
+                         sc->name, who, r->sim_at_refusal);
+                expect_true(r->sim_at_refusal == 0u, msg);
+            }
             snprintf(msg, sizeof(msg), "%s: %s opened no episode", sc->name, who);
             expect_true(r->n_ep_init + r->n_ep_follow == 0u, msg);
         }
         goto done;
+    }
+    if (sc->hold_at) {
+        for (k = 0; k < nseats; ++k) {
+            snprintf(msg, sizeof(msg), "%s: seat %d stopped at the hold tick and settled "
+                     "(sim %u, furthest %u, hold %u)", sc->name, seat_of[k], rr[k]->hold_sim,
+                     rr[k]->hold_max_sim, sc->hold_at);
+            expect_true(rr[k]->hold_settled && rr[k]->hold_sim == sc->hold_at &&
+                            rr[k]->hold_max_sim == sc->hold_at && rr[k]->hold_released,
+                        msg);
+            snprintf(msg, sizeof(msg), "%s: seat %d held the same state as seat 0 "
+                     "(%08x vs %08x)", sc->name, seat_of[k], rr[k]->hold_digest, rr[0]->hold_digest);
+            expect_true(rr[k]->hold_digest == rr[0]->hold_digest, msg);
+            snprintf(msg, sizeof(msg), "%s: seat %d confirmed the paused state without "
+                     "running another tick (confirmed %u, hold %u)", sc->name,
+                     seat_of[k], rr[k]->hold_confirmed, sc->hold_at);
+            expect_true(rr[k]->hold_confirmed + 1u >= sc->hold_at, msg);
+        }
     }
     for (k = 0; k < nseats; ++k) {
         snprintf(msg, sizeof(msg), "%s: seat %d ran the match (sim %u)", sc->name, seat_of[k], rr[k]->sim);
@@ -973,7 +1082,7 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
                     msg);
     }
     snprintf(msg, sizeof(msg), "%s: episodes ran (nothing exercised otherwise)", sc->name);
-    expect_true(sum_init > 0u && sum_follow > 0u, msg);
+    expect_true((sum_init > 0u && sum_follow > 0u) || sc->force_mispredict == 0, msg);
     snprintf(msg, sizeof(msg), "%s: 0 forks", sc->name);
     expect_true(sum_fork == 0u, msg);
     snprintf(msg, sizeof(msg), "%s: no match refused to start", sc->name);
@@ -1013,13 +1122,15 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
         snprintf(msg, sizeof(msg), "%s: a follower behind the load tick followed it "
                  "(deferred %u, at our tip %u, refused %u)", sc->name, sum_deferred,
                  sum_at_tip, sum_refused);
-        expect_true(sum_deferred + sum_at_tip > 0u && sum_refused == 0u, msg);
+        expect_true(sum_deferred + sum_at_tip > 0u &&
+                        (sc->expect_no_refusal == 2 ? sum_missing_snap_refused == 0u
+                                                   : sum_refused == 0u), msg);
     }
     /* No advisory stall on a link that loses nothing: an aborted episode no
      * longer leaves a stale digest behind, and nothing else should stall. */
     snprintf(msg, sizeof(msg), "%s: no chain stall (%u)", sc->name, sum_stall);
     expect_true(sum_stall == 0u || (sc->loss_pct && sc->loss_pct[0]), msg);
-    if (sc->mode_a || sc->mode_b) {
+    if ((sc->mode_a || sc->mode_b) && sc->force_mispredict > 0) {
         uint32_t ra = 0;
         for (k = 0; k < nseats; ++k)
             if (k == 0 ? sc->mode_a : sc->mode_b)
@@ -1042,6 +1153,10 @@ static void run_scenario(const Scenario *sc, unsigned port_base)
     if (upto >= TOY_TICKS) upto = TOY_TICKS - 1u;
     snprintf(msg, sizeof(msg), "%s: the confirmed frontier advanced (%u)", sc->name, upto);
     expect_true(upto >= sc->ticks / 3u, msg);
+    if (sc->settle_final) {
+        snprintf(msg, sizeof(msg), "%s: settled through the final input window (%u)", sc->name, upto);
+        expect_true(upto + 20u >= sc->ticks, msg);
+    }
     for (k = 1; k < nseats; ++k) {
         first_bad = 0;
         for (t = 1; t <= upto; ++t) {
@@ -1065,9 +1180,27 @@ int main(int argc, char **argv)
      * 60 Hz frontend cadence, so a pass here means what a pass there means.
      * RNET_SIM_LATENCY_MS is one-way per peer: RTT is double. */
     static const Scenario scenarios[] = {
+        { .name = "packed-digital-inline", .latency_ms = "45", .jitter_ms = "5",
+          .ticks = 480u, .initial_delay = 2, .packed_inputs = 1 },
+        { .name = "packed-digital-incremental", .mode_a = 1, .mode_b = 1,
+          .latency_ms = "45", .jitter_ms = "5", .ticks = 480u,
+          .initial_delay = 2, .packed_inputs = 1 },
         /* name                  mode A, B   latency jitter force  ticks  one-side */
         { "inline-loopback",     0, 0,       "0",   "0",   45,    420u,  0 },
         { "mixed-rtt60",         0, 1,       "30",  "8",   45,    420u,  0 },
+        /* A low lobby delay is raised by the scheduler's rollback floor.
+         * Both peers then meet an injected miss while rebuilding the cushion.
+         * A hidden, already-arrived row must not strand both at one tick. */
+        { .name = "cushion-rebuild-injection", .mode_a = 1, .mode_b = 1,
+          .latency_ms = "25", .jitter_ms = "10", .force_mispredict = 45,
+          .ticks = 240u, .initial_delay = 2, .inject_both = 1 },
+        /* Both incremental peers can predict just before the other opens an
+         * episode. That input may arrive only during sealing: its prediction
+         * must resolve before the load snapshot can be compared. */
+        { .name = "baseline-prefix", .mode_a = 1, .mode_b = 1,
+          .latency_ms = "25", .jitter_ms = "10", .force_mispredict = 45,
+          .ticks = 3300u, .initial_delay = 2, .inject_both = 1, .slow_ms = 2,
+          .snap_capacity = 40u },
         { "incremental-rtt200",  1, 1,       "100", "25",  45,    420u,  0 },
         /* The stop propagates: only the initiator is asked. */
         { "drain-one-side-rtt200", 0, 0,     "100", "25",  45,    420u,  1 },
@@ -1077,6 +1210,9 @@ int main(int argc, char **argv)
           1, 0, "boot_digest_mismatch" },
         { "refuse-mod-mismatch", 0, 1,       "30",  "8",   0,     420u,  0,
           0, 1, "mod_set_mismatch" },
+        { .name = "refuse-chain-fork", .mode_a = 0, .mode_b = 1,
+          .latency_ms = "30", .jitter_ms = "8", .ticks = 420u,
+          .refusal = "confirmed_state_desync", .force_chain_fork = 1 },
         /* The follower runs 3-4 ticks behind on a 0 ms link, so the
          * initiator's load tick is often one it has not simulated yet: it must
          * follow (deferred, or at its tip), never refuse -- and the chain must
@@ -1090,7 +1226,7 @@ int main(int argc, char **argv)
         { "3seat-loopback",      1, 1,       "0",   "0",   45,    420u,  0,
           0, 0, NULL, 3, 0u, 1, 0 },
         { "3seat-behind",        1, 1,       "0",   "0",   30,    420u,  0,
-          0, 0, NULL, 3, 50u, 1, 1, 1, 0u },
+          0, 0, NULL, 3, 100u, 1, 2, 1, 0u },
         { "4seat-rtt200",        1, 1,       "100", "25",  45,    420u,  0,
           0, 0, NULL, 4, 0u, 1, 0 },
         { "4seat-mixed-rtt60",   0, 1,       "30",  "8",   45,    420u,  1,
@@ -1111,6 +1247,19 @@ int main(int argc, char **argv)
          * latency so the players mispredict and roll back around it. */
         { "4seat-observer-rtt60", 1, 1,      "30",  "8",   45,    420u,  0,
           0, 0, NULL, 4, 0u, 1, 0, 0, 0u, NULL, 0u, 1 },
+        /* A paused menu: every seat stops on one tick with predictions still
+         * being corrected around it (forced mispredicts, jitter, loss), holds
+         * for a second, and resumes in the same epoch. */
+        { "hold-confirmed",      1, 1,       "0",   "0",   0,     240u,  0,
+          0, 0, NULL, 0, 0u, 1, 0, 0, 0u, NULL, 0u, 0, 120u },
+        { "hold-rtt60",          0, 1,       "30",  "8",   45,    420u,  0,
+          0, 0, NULL, 0, 0u, 1, 0, 0, 0u, NULL, 0u, 0, 200u },
+        { "hold-4seat-loss2",    1, 1,       "30",  "8",   45,    420u,  0,
+          0, 0, NULL, 4, 0u, 1, 0, 0, 0u, "2", 0u, 0, 200u },
+        { .name = "two-side-prefix-loss", .mode_a = 1, .mode_b = 1,
+          .latency_ms = "20", .jitter_ms = "5", .force_mispredict = 15,
+          .ticks = 1200u, .seats = 2, .modset = 1, .loss_pct = "2",
+          .inject_both = 1, .snap_capacity = 40u, .settle_final = 1 },
     };
     /* Four ports per scenario from a per-process base; kept inside
      * 20000..60003 however many scenarios there are (a base near the top of

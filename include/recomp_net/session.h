@@ -6,6 +6,8 @@
 #include "recomp_net/input.h"
 #include "recomp_net/rollback.h"
 #include "recomp_net/types.h"
+#include "recomp_net/telemetry.h"
+#include "recomp_net/transport.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +43,14 @@ int rnet_session_start_lan(RNetSession *s, const char *bind_hostport, const char
  * server input relay is not enabled.
  */
 int rnet_session_start_lan_hub(RNetSession *s, const char *bind_hostport);
+
+/* Attach an already-proven external path before transport start. Copies the
+ * callbacks, not their context. Startup/build/profile checks remain mandatory.
+ * No network socket or ICE agent is created or taken by this call. */
+int rnet_session_start_external(RNetSession *s, const RNetPacketTransport *transport);
+/* Latched on an external path's disconnect, overflow or invalid callback result.
+ * A failed session cannot admit more frames; create a new one for a rematch. */
+int rnet_session_transport_failed(const RNetSession *s);
 
 /*
  * Start ICE-backed session (requires RNET_ENABLE_ICE). After create, host must
@@ -110,8 +120,14 @@ int rnet_session_input_desync(const RNetSession *s, rnet_u32 *tick, rnet_u32 *lo
 /** Best-effort BYE so the peer can drop immediately instead of waiting for timeout. */
 int rnet_session_send_bye(RNetSession *s);
 
+#define RNET_ROLLBACK_SILENCE_MS 15000u
+
 /**
  * Non-zero if peer sent BYE or no valid UDP for timeout_ms after first RX.
+ * Once the shared rollback driver manages a live direct LAN/ICE match, the
+ * timeout is per occupied peer and has a common 15 second floor. The worker
+ * maintains the link for simulation pauses of up to 60 seconds. No heartbeat
+ * survives a process freeze. Zero remains BYE-only in every mode.
  * Pass ~1500 for a snappy disconnect while still tolerating brief stalls.
  * Pass 0 for BYE-only (no silence timeout) — used during load barriers and
  * while LINKING before HELLO (rematch boot can exceed 15s on one peer).
@@ -239,6 +255,24 @@ typedef struct RNetSessionStats
 } RNetSessionStats;
 
 void rnet_session_get_stats(const RNetSession *s, RNetSessionStats *out);
+
+/* Experimental local input policy. Enable BEFORE transport/profile setup.
+ * HELLO/DELAY_SYNC cannot change this peer's D. Published rows stay immutable;
+ * decreases drain the existing pipeline. */
+int rnet_session_enable_local_inputs(RNetSession *s);
+int rnet_session_local_inputs_enabled(const RNetSession *s);
+int rnet_session_set_local_delay(RNetSession *s, rnet_u8 delay);
+typedef void (*RNetCanonicalizeFn)(void *ctx, RNetInputSample *sample);
+/* Runs once before publication, never on receipt. */
+int rnet_session_set_input_transform(RNetSession *, RNetCanonicalizeFn, void *ctx);
+int rnet_session_input_age_us(const RNetSession *, rnet_u32 tick, rnet_u64 *age);
+int rnet_session_get_peer_telemetry(const RNetSession *, int seat, RNetPeerTelemetry *out);
+/* Opt in to the path echo (RB_SYNC ops 9/10, four per second while RUNNING)
+ * and input sample ages. Off by default: a session that never calls this or
+ * rnet_session_enable_local_inputs sends no echo and stamps no samples, and
+ * passes ops 9/10 on exactly as before. Local-input sessions imply it. */
+int rnet_session_enable_telemetry(RNetSession *s);
+int rnet_session_telemetry_enabled(const RNetSession *s);
 
 /* Savestate / SRAM transfer ops for rnet_session_state_begin / probe. */
 #define RNET_STATE_OP_SAVE 0 /* peer stores file; admit stalls until probe/xfer done */
@@ -468,12 +502,22 @@ void rnet_session_clear_remote_inputs(RNetSession *s);
  * Needed when one UDP commit is lost and the hash-chain frontier has only
  * its local half. No episode or input row is changed by this request. */
 #define RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST 6u
+/* Immutable execution startup barrier (startup_profiles.h). Reserved by the
+ * session; never forwarded to the episode driver's RB_SYNC receive queue. */
+#define RNET_RB_SYNC_OP_PROFILE_OFFER 7u
+#define RNET_RB_SYNC_OP_PROFILE_ACK 8u
+/* 9/10 carry the experiment's path echo. Identity is three immutable startup
+ * fragments, never an episode or a room-wide correction handshake. */
+#define RNET_RB_SYNC_OP_PROFILE_IDENTITY 11u
 
 /* RB_SYNC flags (BEGIN): initiator-authoritative episode attributes the
  * follower must adopt verbatim so both peers run the same episode shape. */
 #define RNET_RB_SYNC_FLAG_LIGHT_TIP 0x01u /* light-tip class (skip ready-ACK RTT) */
 #define RNET_RB_SYNC_FLAG_REREPLAY 0x02u  /* tip-extend requires re-replay from load */
 #define RNET_RB_SYNC_FLAG_MEDIA_KF 0x04u  /* FMV media keyframe episode (§97) */
+/* NACK only: c is the earliest unsettled input tick. The next load must be
+ * <= c; retrying the refused load cannot repair that prefix. */
+#define RNET_RB_SYNC_FLAG_PREFIX 0x08u
 
 /* Shared cooldown classes carried by ABORT (mismatch_tick field). */
 #define RNET_RB_ABORT_CLASS_REALIGN 0u  /* clean realign heal: no cooldown */
@@ -536,7 +580,7 @@ int rnet_session_take_modset_ack(RNetSession *s, rnet_u8 *status, char *reason,
 
 /* Sender slot (packet header) of the rb_* message most recently returned by
  * take_rb_sync / take_rb_seal_rows / take_rb_baseline / take_rb_post /
- * take_rb_frame_commit / take_modset_ack, or -1 before any. Call it right after the take it describes. With two seats there
+ * take_rb_frame_commit / take_modset_ack / take_rb_resolved, or -1 before any. Call it right after the take it describes. With two seats there
  * is one peer and this is redundant; with more, an episode needs a BASELINE
  * and a POST from EVERY peer, and without the sender the first reply to
  * arrive would answer for all of them. */
@@ -547,6 +591,9 @@ int rnet_session_rb_last_take_from(const RNetSession *s);
 rnet_u32 rnet_session_rb_ctrl_dropped(const RNetSession *s);
 
 int rnet_session_send_rb_resolved(RNetSession *s, rnet_u32 resolved_through);
+/* One entry per sender (its highest advert since the last take);
+ * rnet_session_rb_last_take_from() names the seat. A receiver with more than
+ * one peer keeps a frontier per seat and trusts only the lowest. */
 int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through);
 
 #ifdef __cplusplus

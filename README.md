@@ -1,17 +1,28 @@
 # recomp-net
 
-Portable **delay-sync** netcode library for recompilation / modern-runtime hosts
-(N64Recomp, PSX recomp, and similar). Classic lockstep: every peer stalls until
-remote inputs for `wire = sim + D` arrive. Optional **ICE** transport via
+Portable **delay-sync and rollback** netcode library for recompilation hosts.
+Delay-sync simulates wire tick T and samples local input for T+D. Optional
+**ICE** transport via
 [libjuice](https://github.com/paullouisageneau/libjuice).
 
 BattleShip’s netplay stack is a **design reference only** — this repo does not
-vendor SSB64 code and does not implement rollback, automatch, or game UI.
+vendor SSB64 code. Hosts own game UI and simulation/snapshot implementations.
+
+This experimental branch also provides local rollback with opaque input rows,
+confirmed-state checks and match telemetry. It is not merge-qualified. See
+[the RFC](docs/rfc-local-rollback.md) and
+[Echoes integration assessment](docs/echoes-integration.md).
+The [consumer feasibility review](docs/host-feasibility.md) covers the other
+engines, shared snapshots, UI and distributed GBA linking.
+The optional [private Windows packet pipe](docs/packet-pipe.md) supports a
+launcher retaining ICE while a child process owns its simulation session.
 
 ## Features (v0.1)
 
 - Opaque per-slot input blobs (`RNetInputSample`)
 - Fixed input delay `D` with `try_admit` / `advance` host loop
+- Optional [fixed startup profile agreement](docs/startup-profiles.md) from
+  actual capabilities and qualified profiles, with a common portable fallback
 - UDP LAN transport and optional ICE mux
 - Portable, ranked local IPv4 interface discovery for LAN launchers
 - Synchronous RFC 5389 external IPv4 discovery through configurable STUN
@@ -186,9 +197,10 @@ SNES-oriented checklist: snesrecomp `docs/RECOMP_NET.md` (“Per-game patches”
 ## Modes
 
 - **Delay-sync (main, v0.1):** shipped `RNetSession` lockstep used by MotK / snes / psx.
-- **Rollback (`feat/rollback` branch):** shared rollback architecture; first layer is the
-  portable input contract (`recomp_net/input_contract.h`), with episode orchestration over
-  a host snapshot/hash vtable planned next. See [docs/rollback.md](docs/rollback.md).
+- **Episode rollback:** shared driver (`recomp_net/rb_driver.h`) over the host's
+  snapshots, simulation and digests. See [docs/rollback.md](docs/rollback.md).
+- **Experimental local rollback:** `recomp_net/local_rollback.h`; each peer
+  corrects its own prediction. Wire 4 isolates this branch from release peers.
 
 ## Non-goals
 

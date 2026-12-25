@@ -216,7 +216,7 @@ typedef struct RNetRbDriverConfig
      * (SNES_RB_*) keep working and a harness that pins "<alias>_X=0" for one
      * peer cannot be overridden by a generic name leaking from the parent.
      * NAME: PREDICTION SNAP_INTERVAL EPISODE_TIMEOUT_MS TIP_RUNWAY
-     * LOCKSTEP LOCKSTEP_TICKS RETRY_HOLD FORCE_FORK FORCE_MISPREDICT FORCE_BOOT_FORK
+     * LOCKSTEP LOCKSTEP_TICKS RETRY_HOLD URGENT_RETRY FORCE_FORK FORCE_MISPREDICT FORCE_BOOT_FORK
      * FORCE_MOD_MISMATCH FORCE_MODSET ALLOW_BOOT_FORK ALLOW_MOD_MISMATCH. */
     const char *env_alias;
     /* Validation only (FORCE_MISPREDICT): the button bits flipped in an

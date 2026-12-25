@@ -236,6 +236,10 @@ struct RNetRbDriver {
     int      retry_hold;
     int      retry_hold_active;
     uint32_t retry_hold_tick, retry_hold_tries, retry_hold_ms;
+    /* An owed tick about to leave the peers' snapshots is retried through the
+     * back-off (see rb_owed_urgent). URGENT_RETRY=0: off. */
+    int      urgent_retry;
+    uint32_t urgent_tick, urgent_tries, urgent_after;
     uint32_t prefix_load_cap;    /* peer's unsettled prefix: load <= this tick */
     uint8_t prefix_load_cap_valid;
 
@@ -685,6 +689,9 @@ static void rb_owed_reset(RNetRbDriver *d)
     d->retry_hold_active = 0;
     d->retry_hold_tick = 0u;
     d->retry_hold_tries = 0u;
+    d->urgent_tick = 0u;
+    d->urgent_tries = 0u;
+    d->urgent_after = 0u;
     d->prefix_load_cap = 0u;
     d->prefix_load_cap_valid = 0u;
 }
@@ -820,6 +827,20 @@ static int rb_unsettled_before(RNetRbDriver *d, uint32_t load,
         *slot = first_slot;
     }
     return found;
+}
+
+/* A prefix cap older than every snapshot we hold refuses each episode of ours
+ * for good, as an aged fork cap would (rb_snap_floor): nothing is left that
+ * could load it, and only a commit could lift it. */
+static void rb_prefix_cap_check(RNetRbDriver *d)
+{
+    uint32_t oldest;
+    if (!d->prefix_load_cap_valid ||
+        !d->host.snap_oldest(d->host.ctx, &oldest) || d->prefix_load_cap >= oldest)
+        return;
+    rb_log(d, "RB prefix cap %u aged out (oldest snap %u) — lifted\n",
+           (unsigned)d->prefix_load_cap, (unsigned)oldest);
+    d->prefix_load_cap_valid = 0u;
 }
 
 /* Deepest tick <= want that we still hold a snapshot for. Returns 0 and
@@ -1793,6 +1814,7 @@ int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDri
     }
     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
     d->retry_hold = rb_env_int(d, "RETRY_HOLD", 1, 0, 1);
+    d->urgent_retry = rb_env_int(d, "URGENT_RETRY", 1, 0, 1);
     d->force_mod_mismatch = rb_env_int(d, "FORCE_MOD_MISMATCH", 0, 0, 1);
     {
         const char *v = rb_env_str(d, "FORCE_MODSET", NULL, 0);
@@ -2329,8 +2351,13 @@ static void rb_commit_episode(RNetRbDriver *d)
      * failure path below, which is the only place it belongs.
      */
     rnet_rb_commit_promote_sealed(d->rb);
-    if (d->prefix_load_cap_valid && d->corr.load_tick <= d->prefix_load_cap &&
-        d->corr.target_tick >= d->prefix_load_cap)
+    /* A peer refuses an episode while it has anything unsettled before the
+     * load, so one that every peer followed past the cap says the capped tick
+     * is settled, also when it loaded after it. Asking for a span that holds
+     * the cap left it set for good when the peer had settled the tick by
+     * itself: seen with 4 seats, cap 298, the episode that committed 299..302;
+     * the cap then aged out and this seat never opened an episode again. */
+    if (d->prefix_load_cap_valid && d->corr.target_tick >= d->prefix_load_cap)
         d->prefix_load_cap_valid = 0u;
     /* Both peers just agreed on a replayed span, and the replay re-keyed the
      * store onto that timeline. Whatever was poisoned before is gone, so the
@@ -2675,6 +2702,7 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
 
     if (as_initiator) {
         uint32_t want = mismatch_tick;
+        rb_prefix_cap_check(d);
         if (d->prefix_load_cap_valid && want > d->prefix_load_cap)
             want = d->prefix_load_cap;
         if (!rb_snap_floor(d, want, &load)) {
@@ -3242,12 +3270,83 @@ static int rb_retry_hold(RNetRbDriver *d)
     return 1;
 }
 
+/* The back-off after an abort (RB_COOLDOWN_TICKS) can outlast the peers'
+ * snapshots: seen with four seats on a bad link, one of them slow. A peer's
+ * unsettled prefix had put the load 21 ticks before the mismatch, the next
+ * episode timed out on a lost POST, and the one after the back-off reached a
+ * peer whose oldest snapshot was one tick past the load: refused, and LOST.
+ * So once the load tick a retry would use comes near what the furthest peer
+ * still holds, the retry goes through the back-off, at most RB_URGENT_TRIES
+ * times for one tick, RB_URGENT_SPACING ticks apart. */
+#define RB_URGENT_TRIES 4u
+#define RB_URGENT_SPACING 2u
+
+static int rb_owed_urgent(RNetRbDriver *d)
+{
+    RNetSession *s = rb_session(d);
+    uint32_t t, load, earlier, reach, ahead, delay = (uint32_t)rb_input_delay(d);
+    int slot, eslot;
+    if (!d->urgent_retry || d->stage != kRbIdle || d->defer_valid ||
+        d->quiesce != RNET_RB_QUIESCE_NONE ||
+        !(rb_cooldown_active(d) || d->sim < d->owed_retry_after) ||
+        !rb_owed_first(d, &t, &slot))
+        return 0;
+    load = t;
+    rb_prefix_cap_check(d);
+    if (d->prefix_load_cap_valid && load > d->prefix_load_cap)
+        load = d->prefix_load_cap;
+    if (rb_unsettled_before(d, load, &earlier, &eslot))
+        load = earlier;
+    /* How far past us a peer may be when our BEGIN reaches it: the prediction
+     * limit and the delay, or what its tip says, and the link. */
+    ahead = (uint32_t)d->prediction_cap + delay + 2u;
+    for (slot = 0; s && slot < rb_slot_count(d); ++slot) {
+        rnet_u32 tip;
+        uint32_t lead;
+        if (!(rb_expect_mask(d) & (1u << slot)) ||
+            !rnet_session_remote_tip(s, slot, &tip) || tip <= d->sim + delay)
+            continue;
+        lead = tip - delay - d->sim + d->rtt_ema_ms / 16u + 3u;
+        if (lead > ahead)
+            ahead = lead;
+    }
+    reach = d->cfg.snap_depth * (d->snap_interval ? d->snap_interval : 1u);
+    if (reach <= ahead || d->sim - load < reach - ahead)
+        return 0;
+    if (d->urgent_tick != t) {
+        d->urgent_tick = t;
+        d->urgent_tries = 0u;
+        d->urgent_after = 0u;
+    }
+    if (d->urgent_tries >= RB_URGENT_TRIES || d->sim < d->urgent_after)
+        return 0;
+    d->urgent_tries++;
+    d->urgent_after = d->sim + RB_URGENT_SPACING;
+    d->cooldown_until_tick = d->sim;
+    d->owed_retry_after = d->sim;
+    rb_log(d, "RB urgent retry tick=%u slot=%d load=%u at sim=%u — about to "
+              "leave the peers' snapshots, so not after the back-off (try %u)\n",
+           (unsigned)t, (int)d->owed_slot[t % RNET_INPUT_HIST_DEPTH],
+           (unsigned)load, (unsigned)d->sim, (unsigned)d->urgent_tries);
+    return 1;
+}
+
 static void rb_on_nack(RNetRbDriver *d, uint32_t epoch, uint32_t c, uint8_t flags)
 {
     if (d->stage != kRbIdle && epoch == d->corr.epoch_id) {
         int prefix = (flags & RNET_RB_SYNC_FLAG_PREFIX) &&
                      c < d->corr.load_tick;
-        if (prefix) {
+        /* A tick older than our snapshots is one we cannot load for the peer:
+         * no cap, and the ordinary back-off, so the two do not trade BEGINs
+         * and refusals every round trip until the peer gives the tick up. */
+        int loadable = prefix && c >= rb_snap_oldest_or0(d);
+        if (prefix && !loadable) {
+            rb_owed_mark(d, d->corr.mismatch_tick, d->corr.slot);
+            rb_log(d, "RB prefix realign epoch=%u -- tick %u is older than our "
+                      "snapshots (oldest=%u); no cap\n",
+                   (unsigned)epoch, (unsigned)c, (unsigned)rb_snap_oldest_or0(d));
+        }
+        if (loadable) {
             if (!d->prefix_load_cap_valid || c < d->prefix_load_cap)
                 d->prefix_load_cap = c;
             d->prefix_load_cap_valid = 1u;
@@ -3266,7 +3365,7 @@ static void rb_on_nack(RNetRbDriver *d, uint32_t epoch, uint32_t c, uint8_t flag
         rb_episode_abort(d, RNET_RB_ABORT_CLASS_REALIGN, "peer NACK");
         /* Retry the supplied safe earlier load before the short
          * snapshot ring ages out. Other refusals retain backoff. */
-        if (prefix) {
+        if (loadable) {
             d->cooldown_until_tick = d->sim;
             d->owed_retry_after = d->sim;
         }
@@ -3927,6 +4026,7 @@ static void rb_reconcile_wire(RNetRbDriver *d)
 
     if (rb_retry_hold(d))
         return;
+    (void)rb_owed_urgent(d);
 
     /* A correction owed from an episode that did not commit comes first: it is
      * the oldest thing wrong with our timeline. */

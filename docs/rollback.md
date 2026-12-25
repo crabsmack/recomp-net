@@ -337,6 +337,22 @@ state, so a correction that never lands is a measurable divergence):
   behind never holds, so two seats cannot wait for each other. Nothing on the
   wire changes: one side having it is enough for the corrections that side
   opens. `RETRY_HOLD=0` switches it off (the control).
+- **A peer's prefix cap does not outlive its reason.** A follower with an
+  unsettled tick refuses an episode that loads after it, and the initiator then
+  loads no later than that tick ("RB prefix realign"). Only a commit whose span
+  held the tick lifted that cap. When the peer settled the tick by itself, the
+  next commit loaded after it, the cap stayed, aged out of the snapshots, and
+  that seat's every later episode was refused ("no snapshot in reach" with the
+  mismatch inside the ring): its corrections were LOST. Any episode agreed past
+  the cap lifts it now, and one older than our snapshots is dropped.
+- **A correction about to leave the peers' snapshots does not wait out the
+  back-off** ("RB urgent retry"). Four seats on a bad link, one slow: a peer's
+  unsettled prefix moved the load 21 ticks before the mismatch, the next episode
+  timed out on a lost POST, and the retry after the 30-tick back-off reached a
+  peer whose oldest snapshot was one tick past that load (LOST, with 64
+  snapshots). Counted from the load tick a retry would use, not from the
+  mismatch; at most 4 such retries of one tick, 2 ticks apart. `URGENT_RETRY=0`
+  switches it off (the control).
 - **Confirmed is final.** `rnet_rb_driver_confirmed_through` was the agreed
   digests' watermark alone, which can pass a tick run on a wrong guess, a
   correction still owed or an open episode's span; the tick then ran again on

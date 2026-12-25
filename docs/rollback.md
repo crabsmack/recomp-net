@@ -326,6 +326,22 @@ state, so a correction that never lands is a measurable divergence):
   LOST"): once its replay would exceed the 64-row seal mask, or when it ages
   out of the input history. The second used to happen silently, and the
   drain line of a peer that had forked reported "still owed: 0".
+- **A correction refused for want of the peer's rows waits for them** ("RB
+  retry hold"). An episode's span ends at its initiator's tip; a peer more than
+  its input delay behind that has no rows of its own for the end of it and
+  refuses ("no local row"). With one seat at 6-11 ticks a second the other sits
+  at its prediction limit, every retry (30 ticks apart) was refused the same
+  way, and the correction was LOST: a desync. After such a refusal the initiator
+  now runs no new tick until every peer's rows reach its tip, then opens the
+  episode at once. At most 4 holds of one tick, 5 s each. The seat furthest
+  behind never holds, so two seats cannot wait for each other. Nothing on the
+  wire changes: one side having it is enough for the corrections that side
+  opens. `RETRY_HOLD=0` switches it off (the control).
+- **Confirmed is final.** `rnet_rb_driver_confirmed_through` was the agreed
+  digests' watermark alone, which can pass a tick run on a wrong guess, a
+  correction still owed or an open episode's span; the tick then ran again on
+  other input, after the host had taken it as final. It now stops before all
+  three, as `rnet_rb_driver_confirmed_digest` does.
 
 ### Integrating a host (n64lle, psxrecomp, the next engine)
 

@@ -216,7 +216,7 @@ typedef struct RNetRbDriverConfig
      * (SNES_RB_*) keep working and a harness that pins "<alias>_X=0" for one
      * peer cannot be overridden by a generic name leaking from the parent.
      * NAME: PREDICTION SNAP_INTERVAL EPISODE_TIMEOUT_MS TIP_RUNWAY
-     * LOCKSTEP LOCKSTEP_TICKS FORCE_FORK FORCE_MISPREDICT FORCE_BOOT_FORK
+     * LOCKSTEP LOCKSTEP_TICKS RETRY_HOLD FORCE_FORK FORCE_MISPREDICT FORCE_BOOT_FORK
      * FORCE_MOD_MISMATCH FORCE_MODSET ALLOW_BOOT_FORK ALLOW_MOD_MISMATCH. */
     const char *env_alias;
     /* Validation only (FORCE_MISPREDICT): the button bits flipped in an
@@ -389,7 +389,11 @@ uint64_t rnet_rb_driver_resim_ticks(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_desync_count(const RNetRbDriver *d);
 /* POST-handshake RTT EMA in ms; 0 until an episode has round-tripped. */
 uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d);
-/* Digest-agreed watermark, and how far the local sim runs past it. */
+/* The last tick that is final here, and how far the local sim runs past it:
+ * the digest-agreed watermark, stopped before a tick this peer ran on a guess
+ * it has not settled, before a correction it owes and before an open episode's
+ * load tick. It can therefore step back; a host that acts on it keeps the
+ * highest value it has acted on. */
 uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d);
 uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d);
 /* Return 1 and optionally write the exact post-tick digest when every

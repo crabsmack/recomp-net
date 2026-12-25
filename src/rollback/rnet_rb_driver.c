@@ -230,6 +230,12 @@ struct RNetRbDriver {
     uint32_t owed_tick[RNET_INPUT_HIST_DEPTH];
     int8_t   owed_slot[RNET_INPUT_HIST_DEPTH];   /* -1 = none owed */
     uint32_t owed_retry_after;   /* sim tick before which no retry is tried */
+    /* The owed tick whose episode a peer refused for want of its own rows: no
+     * new tick runs until every peer's rows reach our tip, and the episode
+     * opens then (see rb_retry_hold). RETRY_HOLD=0: off. */
+    int      retry_hold;
+    int      retry_hold_active;
+    uint32_t retry_hold_tick, retry_hold_tries, retry_hold_ms;
     uint32_t prefix_load_cap;    /* peer's unsettled prefix: load <= this tick */
     uint8_t prefix_load_cap_valid;
 
@@ -676,6 +682,9 @@ static void rb_owed_reset(RNetRbDriver *d)
     memset(d->owed_tick, 0, sizeof(d->owed_tick));
     memset(d->owed_slot, -1, sizeof(d->owed_slot));
     d->owed_retry_after = 0u;
+    d->retry_hold_active = 0;
+    d->retry_hold_tick = 0u;
+    d->retry_hold_tries = 0u;
     d->prefix_load_cap = 0u;
     d->prefix_load_cap_valid = 0u;
 }
@@ -1783,6 +1792,7 @@ int rnet_rb_driver_start_with_snapshot_interval(RNetRbDriver *d, const RNetRbDri
                           "(validation only)\n", d->force_mispredict_every);
     }
     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
+    d->retry_hold = rb_env_int(d, "RETRY_HOLD", 1, 0, 1);
     d->force_mod_mismatch = rb_env_int(d, "FORCE_MOD_MISMATCH", 0, 0, 1);
     {
         const char *v = rb_env_str(d, "FORCE_MODSET", NULL, 0);
@@ -3140,6 +3150,98 @@ static void rb_on_peer_post(RNetRbDriver *d, int from, uint32_t epoch,
     d->answered_mask |= bit;
 }
 
+/* ── a refused correction waits for the peers' rows ─────────────────── */
+
+/* Our episode's span ends at our tip. A peer more than its input delay behind
+ * that has not sampled its own rows for the end of the span and must refuse it
+ * ("no local row"). A peer that stays that far behind refuses every retry too,
+ * because we run on and each retry ends at the new tip, until no snapshot (or
+ * the seal mask) reaches the owed tick any more: "correction LOST", and the
+ * two timelines part. Seen with one seat at 6-9 ticks a second and the other
+ * at its prediction limit. So after such a refusal we run no new tick until
+ * every peer's rows reach our tip, and open the episode then.
+ *
+ * The seat furthest behind never holds (every other seat's rows are past its
+ * tip), so two seats cannot wait for each other. Bounded all the same:
+ * RB_RETRY_HOLD_TRIES holds of one tick, RB_RETRY_HOLD_MS each, after which
+ * the ordinary back-off is all there is. Nothing on the wire changes. */
+#define RB_RETRY_HOLD_TRIES 4u
+#define RB_RETRY_HOLD_MS 5000u
+
+static int rb_peer_rows_reach(RNetRbDriver *d, int slot, uint32_t tick)
+{
+    RNetSession *s = rb_session(d);
+    rnet_u32 tip;
+    if (!s || slot < 0 || !rnet_session_remote_tip(s, slot, &tip))
+        return 1;
+    return (int32_t)(tip - rnet_sched_wire_for_sim(tick)) >= 0;
+}
+
+static int rb_all_rows_reach(RNetRbDriver *d, uint32_t tick)
+{
+    uint32_t mask = rb_expect_mask(d);
+    int slot;
+    for (slot = 0; slot < rb_slot_count(d); ++slot)
+        if (slot != rb_local_slot(d) && (mask & (1u << slot)) &&
+            !rb_peer_rows_reach(d, slot, tick))
+            return 0;
+    return 1;
+}
+
+/* A NACK from `from` for our own open episode, before it is aborted. */
+static void rb_retry_hold_note(RNetRbDriver *d, int from)
+{
+    int seat = rb_bit_slot(rb_from_bit(d, from));
+    if (!d->retry_hold || !d->corr.initiator ||
+        d->quiesce != RNET_RB_QUIESCE_NONE ||
+        rb_peer_rows_reach(d, seat, d->corr.target_tick))
+        return;   /* refused for another reason: the ordinary back-off */
+    if (d->retry_hold_tick != d->corr.mismatch_tick) {
+        d->retry_hold_tick = d->corr.mismatch_tick;
+        d->retry_hold_tries = 0u;
+    }
+    if (d->retry_hold_tries >= RB_RETRY_HOLD_TRIES)
+        return;
+    d->retry_hold_tries++;
+    d->retry_hold_active = 1;
+    d->retry_hold_ms = rb_now(d);
+    rb_log(d, "RB retry hold tick=%u — seat %d has no rows up to our tip %u yet; "
+              "no new tick until every peer's rows reach it (try %u)\n",
+           (unsigned)d->retry_hold_tick, seat,
+           (unsigned)(d->sim ? d->sim - 1u : 0u), (unsigned)d->retry_hold_tries);
+}
+
+/* 1 while the hold lasts: no new tick runs and no episode of ours opens. The
+ * poll that ends it with every row there also lifts the back-off, so the owed
+ * episode opens in the same poll, before the peers fall behind again. */
+static int rb_retry_hold(RNetRbDriver *d)
+{
+    uint32_t t;
+    int slot;
+    if (!d->retry_hold_active)
+        return 0;
+    if (!rb_owed_first(d, &t, &slot) || t != d->retry_hold_tick || !d->sim ||
+        d->quiesce != RNET_RB_QUIESCE_NONE) {
+        d->retry_hold_active = 0;   /* a peer's episode corrected it, or it is gone */
+        return 0;
+    }
+    if (d->stage != kRbIdle || d->defer_valid)
+        return 0;   /* a peer's episode first */
+    if (rb_all_rows_reach(d, d->sim - 1u)) {
+        d->retry_hold_active = 0;
+        d->cooldown_until_tick = d->sim;
+        d->owed_retry_after = d->sim;
+        return 0;
+    }
+    if ((uint32_t)(rb_now(d) - d->retry_hold_ms) >= RB_RETRY_HOLD_MS) {
+        rb_log(d, "RB retry hold of tick=%u given up after %u ms\n",
+               (unsigned)t, (unsigned)RB_RETRY_HOLD_MS);
+        d->retry_hold_active = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static void rb_on_nack(RNetRbDriver *d, uint32_t epoch, uint32_t c, uint8_t flags)
 {
     if (d->stage != kRbIdle && epoch == d->corr.epoch_id) {
@@ -3382,6 +3484,8 @@ static void rb_drain_wire(RNetRbDriver *d)
             rb_follow_or_defer(d, epoch, a, b, c, (int)slot, flags);
             break;
         case RNET_RB_SYNC_OP_NACK:
+            if (d->stage != kRbIdle && epoch == d->corr.epoch_id)
+                rb_retry_hold_note(d, from);
             rb_on_nack(d, epoch, c, flags);
             break;
         case RNET_RB_SYNC_OP_ABORT:
@@ -3821,6 +3925,9 @@ static void rb_reconcile_wire(RNetRbDriver *d)
         }
     }
 
+    if (rb_retry_hold(d))
+        return;
+
     /* A correction owed from an episode that did not commit comes first: it is
      * the oldest thing wrong with our timeline. */
     if (d->stage == kRbIdle && !rb_cooldown_active(d) && d->sim >= d->owed_retry_after &&
@@ -4245,6 +4352,11 @@ static RNetRbAdmit rb_poll_admit_inner(RNetRbDriver *d)
             d->hold_logged = 1;
         }
         d->stall_tag = "session_hold";
+        return RNET_RB_ADMIT_STALL;
+    }
+
+    if (d->retry_hold_active && d->stage == kRbIdle && !d->defer_valid) {
+        d->stall_tag = "retry_hold";
         return RNET_RB_ADMIT_STALL;
     }
 
@@ -4726,7 +4838,26 @@ int rnet_rb_driver_hold_settled(const RNetRbDriver *d)
 
 uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d)
 {
-    return (d && d->rb) ? rnet_rb_resolved_through(d->rb) : 0u;
+    uint32_t through, from, t;
+    int slot;
+    if (!d || !d->rb)
+        return 0u;
+    through = rnet_rb_resolved_through(d->rb);
+    /* The frontier is agreed digests, and a digest can agree although one side
+     * ran the tick on a guess (the game did not read that pad on that tick).
+     * Such a tick is not final here until the guess is settled: its real row
+     * may still open an episode that runs it again. So stop before the first
+     * tick still on a guess, before a correction we owe, and before the load
+     * tick of an open episode, as rnet_rb_driver_confirmed_digest does. */
+    from = d->sim > RNET_INPUT_HIST_DEPTH ? d->sim - RNET_INPUT_HIST_DEPTH : 0u;
+    if (rnet_ih_first_predicted(&d->ih, rb_expect_mask(d), from, d->sim, &t, &slot) &&
+        t <= through)
+        through = t ? t - 1u : 0u;
+    if (rb_owed_first(d, &t, &slot) && t <= through)
+        through = t ? t - 1u : 0u;
+    if (d->stage != kRbIdle && d->corr.load_tick <= through)
+        through = d->corr.load_tick ? d->corr.load_tick - 1u : 0u;
+    return through;
 }
 
 uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d)
